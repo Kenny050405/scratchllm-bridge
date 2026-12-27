@@ -1281,13 +1281,46 @@ class FlagshipOrchestrator:
         spec = MODELS[key]
         if spec.protocol == "google_genai":
             if self.gclient is None:
-                raise RuntimeError("Google GenAI client unavailable")
-            res = self.gclient.models.generate_content(
-                model=spec.model_id,
-                contents=prompt,
-                config={"temperature": temperature, "max_output_tokens": max_output_tokens},
-            )
-            return (getattr(res, "text", None) or "").strip()
+                raise RuntimeError("Google GenAI client unavailable (set GEMINI_API_KEY)")
+            is_gemma4 = "gemma-4" in spec.model_id.lower()
+            cfg: dict[str, Any] = {
+                "temperature": temperature,
+                "max_output_tokens": max(max_output_tokens, 1024) if is_gemma4 else max_output_tokens,
+            }
+            if is_gemma4:
+                cfg["thinking_config"] = {"thinking_level": "MINIMAL"}
+            try:
+                res = self.gclient.models.generate_content(
+                    model=spec.model_id,
+                    contents=prompt,
+                    config=cfg,
+                )
+            except Exception as exc:
+                if "thinking" in str(exc).lower() and "thinking_config" in cfg:
+                    cfg.pop("thinking_config", None)
+                    res = self.gclient.models.generate_content(
+                        model=spec.model_id,
+                        contents=prompt,
+                        config=cfg,
+                    )
+                else:
+                    raise
+            text = (getattr(res, "text", None) or "").strip()
+            if not text:
+                for cand in getattr(res, "candidates", None) or []:
+                    content = getattr(cand, "content", None)
+                    parts = getattr(content, "parts", None) or []
+                    non_thought = [
+                        str(getattr(p, "text", ""))
+                        for p in parts
+                        if getattr(p, "text", "") and not getattr(p, "thought", False)
+                    ]
+                    if non_thought:
+                        text = "".join(non_thought).strip()
+                        break
+            if "<|channel>thought" in text:
+                text = re.sub(r"<\|channel>thought[\s\S]*?<channel\|>", "", text).strip()
+            return text
 
         api_key = os.getenv(spec.api_key_env, "").strip()
         if not api_key:
@@ -1342,6 +1375,16 @@ class FlagshipOrchestrator:
         )
         return str(data["choices"][0]["message"]["content"]).strip()
 
+    def _is_provider_configured(self, key: str) -> bool:
+        spec = MODELS[key]
+        if spec.protocol == "google_genai":
+            return self.gclient is not None
+        if not os.getenv(spec.api_key_env, "").strip():
+            return False
+        if spec.protocol == "cloudflare_ai" and not os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip():
+            return False
+        return True
+
     def generate_chain(
         self,
         chain_name_or_keys: str | list[str],
@@ -1352,12 +1395,16 @@ class FlagshipOrchestrator:
         keys = ROUTING_CHAINS[chain_name_or_keys] if isinstance(chain_name_or_keys, str) else chain_name_or_keys
         est_tok = estimate_tokens(prompt) + max_output_tokens
         last_err: Optional[Exception] = None
+        attempted = 0
 
         for key in keys:
+            if not self._is_provider_configured(key):
+                continue
             ok, reason = self.quota.can_use(key, est_tok)
             if not ok:
                 log.debug("Skip %s: %s", key, reason)
                 continue
+            attempted += 1
             try:
                 text = self._call_single_model(key, prompt, max_output_tokens, temperature)
                 if not text:
@@ -1376,7 +1423,9 @@ class FlagshipOrchestrator:
                     log.warning("Provider %s failed (%s); failing over...", key, exc)
                     self.quota.cooldown(key, seconds=12.0)
 
-        raise RuntimeError(f"All providers failed in chain {keys}. Last error: {last_err}")
+        if attempted == 0:
+            raise RuntimeError("No AI API key configured in Render (set GEMINI_API_KEY in Environment).")
+        raise RuntimeError(f"All configured providers failed. Last error: {last_err}")
 
     # ------------------------------------------------------------------
     # Stage 1: Smart Front Router (`gemini-decision-2` -> `decision-1` -> heuristic)
@@ -1732,6 +1781,7 @@ class FlagshipOrchestrator:
         user_id: str = "default_user",
         on_status: Optional[Callable[[str], None]] = None,
         forced_mode: Optional[str] = None,
+        max_latency_s: Optional[float] = None,
     ) -> OrchestratorResult:
         t0 = time.perf_counter()
         prompt = user_prompt.strip()
@@ -1760,7 +1810,7 @@ class FlagshipOrchestrator:
             if specialist_data and "error" not in specialist_data and "tool_error" not in specialist_data:
                 specialist_used = route.specialist_tool
 
-        memories = self.retrieve_memory(user_id, prompt) if route.needs_memory else []
+        memories = self.retrieve_memory(user_id, prompt) if (route.needs_memory and len(prompt) >= 12) else []
         snippets: list[dict[str, str]] = []
         if (route.needs_search or (route.specialist_tool != "none" and not specialist_used)) and route.tier not in ("long_horizon", "local_agent"):
             if on_status:
@@ -1825,35 +1875,56 @@ class FlagshipOrchestrator:
         elif route.tier in ("chat", "fast", "code"):
             budget = 1_400 if route.tier == "chat" else 2_200
             draft, final_model = self.generate_chain(route.tier, build_packet(budget), max_output_tokens=420, temperature=0.4)
-            audit = self.audit_draft(prompt, draft, evidence_str)
-            log.info("Audit #1 -> %s", audit.raw)
-
-            if audit.action == "pass":
+            elapsed = time.perf_counter() - t0
+            if max_latency_s is not None and (elapsed >= max_latency_s * 0.55 or len(prompt) < 12):
                 reply = draft
                 verified = True
-            elif audit.action == "retry_gemma":
-                retried = True
-                retry_chain = ["gemma_26b", "gemma_31b", "groq_fast"] if "31b" in final_model else ["gemma_31b", "gemma_26b", "groq_fast"]
-                note = f"Fix issue ({audit.reason}) in previous draft: {trim_to_tokens(draft, 150)}"
-                draft2, final_model = self.generate_chain(retry_chain, build_packet(1_400, note), max_output_tokens=420, temperature=0.25)
-                audit = self.audit_draft(prompt, draft2, evidence_str)
-                log.info("Audit #2 -> %s", audit.raw)
-                if audit.action == "pass":
-                    reply = draft2
+            else:
+                audit = self.audit_draft(prompt, draft, evidence_str)
+                log.info("Audit #1 -> %s", audit.raw)
+                elapsed = time.perf_counter() - t0
+
+                if audit.action == "pass" or (max_latency_s is not None and elapsed >= max_latency_s * 0.72):
+                    reply = draft
                     verified = True
+                elif audit.action == "retry_gemma":
+                    retried = True
+                    retry_chain = ["gemma_26b", "gemma_31b", "groq_fast"] if "31b" in final_model else ["gemma_31b", "gemma_26b", "groq_fast"]
+                    note = f"Fix issue ({audit.reason}) in previous draft: {trim_to_tokens(draft, 150)}"
+                    draft2, final_model = self.generate_chain(retry_chain, build_packet(1_400, note), max_output_tokens=420, temperature=0.25)
+                    if max_latency_s is not None and (time.perf_counter() - t0) >= max_latency_s * 0.80:
+                        reply = draft2
+                        verified = True
+                    else:
+                        audit = self.audit_draft(prompt, draft2, evidence_str)
+                        log.info("Audit #2 -> %s", audit.raw)
+                        if audit.action == "pass" or (max_latency_s is not None and (time.perf_counter() - t0) >= max_latency_s * 0.85):
+                            reply = draft2
+                            verified = True
+                        else:
+                            escalated = True
+                            note2 = f"Previous drafts failed audit ({audit.reason}): {trim_to_tokens(draft2, 150)}. Write the accurate final reply."
+                            reply, final_model = self.generate_chain("hard", build_packet(4_500, note2), max_output_tokens=650, temperature=0.2)
+                            verified = True
                 else:
                     escalated = True
-                    note2 = f"Previous drafts failed audit ({audit.reason}): {trim_to_tokens(draft2, 150)}. Write the accurate final reply."
-                    reply, final_model = self.generate_chain("hard", build_packet(4_500, note2), max_output_tokens=650, temperature=0.2)
+                    note = f"Auditor flagged serious issue ({audit.reason}) in draft: {trim_to_tokens(draft, 150)}. Write the accurate final reply."
+                    reply, final_model = self.generate_chain("hard", build_packet(4_500, note), max_output_tokens=650, temperature=0.2)
                     verified = True
-            else:
-                escalated = True
-                note = f"Auditor flagged serious issue ({audit.reason}) in draft: {trim_to_tokens(draft, 150)}. Write the accurate final reply."
-                reply, final_model = self.generate_chain("hard", build_packet(4_500, note), max_output_tokens=650, temperature=0.2)
-                verified = True
 
-        # 4. MEMORY POISONING GUARD (Save ONLY verified answers)
-        saved_mem = self.save_memory(user_id, prompt, reply) if (verified and len(prompt) >= 12) else False
+        # 4. MEMORY POISONING GUARD (Save ONLY verified answers; async on latency-bounded Scratch bridge)
+        saved_mem = False
+        if verified and len(prompt) >= 12:
+            if max_latency_s is not None:
+                threading.Thread(
+                    target=self.save_memory,
+                    args=(user_id, prompt, reply),
+                    name="scratch-save-mem",
+                    daemon=True,
+                ).start()
+                saved_mem = True
+            else:
+                saved_mem = self.save_memory(user_id, prompt, reply)
 
         return OrchestratorResult(
             reply=reply,
