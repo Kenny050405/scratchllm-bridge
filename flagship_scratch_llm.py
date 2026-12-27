@@ -54,6 +54,7 @@ Run modes:
 from __future__ import annotations
 
 import argparse
+import ast
 import concurrent.futures
 import json
 import logging
@@ -347,35 +348,203 @@ def build_model_catalog() -> dict[str, ModelSpec]:
 
 MODELS = build_model_catalog()
 
-# Smart Failover Lanes — EVERY default entry is verified >= 50 RPD!
+# Gemma-4-31B-First Routing & Helper Swarm Lanes — EVERY default entry is verified >= 50 RPD!
+# Gemma 4 31B is ALWAYS the primary default brain; Groq, Flash Lite, Z.AI, Kilo, OpenCode,
+# Cloudflare, and Specialist APIs act as parallel helper co-pilots & failovers to boost Gemma 4 31B!
 ROUTING_CHAINS: dict[str, list[str]] = {
-    # Everyday chat: Gemma 4 31B (14.4K) -> 26B (14.4K) -> Cloudflare Gemma 26B (~500) -> Groq Qwen/20B (200) -> Z.AI (200) -> OpenRouter (50) -> Backups
+    # Primary Flagship Brain (Default EVERYWHERE — Gemma 4 31B #1, NEVER Groq Cloud first!)
+    "gemma_primary": [
+        "gemma_31b", "gemma_26b", "openrouter", "cloudflare_ai",
+        "flash_35", "zai_glm", "groq_qwen", "groq_fast",
+        "cloudflare_glm", "free_ai", "apinext", "arena_ai", "requesty",
+    ],
+    # Direct Chat (Gemma 4 31B #1)
     "chat": [
-        "gemma_31b", "gemma_26b", "cloudflare_ai", "cloudflare_glm",
-        "groq_qwen", "groq_fast", "zai_glm", "openrouter",
-        "free_ai", "apinext", "arena_ai", "requesty", "flash_35",
+        "gemma_31b", "gemma_26b", "openrouter", "cloudflare_ai",
+        "flash_35", "cloudflare_glm", "zai_glm", "groq_qwen", "groq_fast",
+        "free_ai", "apinext", "arena_ai", "requesty",
     ],
-    # Ultra-low-latency quick answers: Groq GPT-OSS 20B (100) -> Gemma 4 26B (14.4K) -> Cloudflare Gemma 26B -> Groq Qwen (100) -> Gemma 4 31B -> Flash 3.5
+    # Quick replies — STILL Gemma 4 31B #1 (never hijacked by Groq Cloud!)
     "fast": [
-        "groq_fast", "gemma_26b", "cloudflare_ai", "groq_qwen",
-        "gemma_31b", "zai_glm", "openrouter", "flash_35",
+        "gemma_31b", "gemma_26b", "openrouter", "cloudflare_ai",
+        "flash_35", "groq_fast", "groq_qwen", "zai_glm",
     ],
-    # Coding & debugging lane: Gemma 4 31B -> Groq Qwen3.8 27B -> Z.AI GLM-4.7-Flash -> Kilo -> Kilo Legacy -> OpenCode -> Flash 3.5 -> OpenAI -> Gemma 26B
+    # Coding & debugging — Gemma 4 31B #1 (coding APIs assist via helper_code + act as failover)
     "code": [
-        "gemma_31b", "groq_qwen", "zai_glm", "kilo_primary", "kilo_legacy",
-        "opencode", "cloudflare_glm", "flash_35", "openai_chatgpt", "openrouter", "gemma_26b",
+        "gemma_31b", "gemma_26b", "groq_qwen", "zai_glm", "kilo_primary", "kilo_legacy",
+        "opencode", "cloudflare_glm", "flash_35", "openai_chatgpt", "openrouter",
     ],
-    # Hard math / deep reasoning / large context (>16K TPM): Flash 3.5 (500) -> Flash 3.1 (500) -> Groq 120B (100) -> Z.AI -> Cloudflare -> OpenAI -> Vercel -> OpenRouter -> Gemma 31B
+    # Hard reasoning / deep analysis — Gemma 4 31B synthesizes with helper_reasoning brief
     "hard": [
-        "flash_35", "flash_31", "groq_120b", "zai_glm", "cloudflare_ai",
-        "openai_chatgpt", "vercel_ai", "openrouter", "gemma_31b", "gemma_26b",
+        "gemma_31b", "flash_35", "flash_31", "groq_120b", "zai_glm",
+        "cloudflare_ai", "openai_chatgpt", "vercel_ai", "openrouter", "gemma_26b",
+    ],
+    # Specialist Helper Co-Pilot Lanes (used in AUTO mode to actively ASSIST Gemma 4 31B!)
+    "helper_reasoning": [
+        "flash_35", "flash_31", "groq_120b", "zai_glm", "groq_qwen",
+        "openai_chatgpt", "cloudflare_glm", "vercel_ai", "gemma_26b",
+    ],
+    "helper_code": [
+        "groq_qwen", "zai_glm", "kilo_primary", "kilo_legacy", "opencode",
+        "flash_35", "groq_120b", "cloudflare_glm", "openai_chatgpt", "gemma_26b",
+    ],
+    "helper_distill": [
+        "gemma_26b", "groq_fast", "cloudflare_ai", "cloudflare_glm", "flash_35", "zai_glm",
+    ],
+    "helper_critic": [
+        "flash_35", "groq_120b", "groq_qwen", "flash_31", "zai_glm", "gemma_26b",
+    ],
+    "heavy_fallback": [
+        "flash_35", "flash_31", "groq_120b", "zai_glm", "openai_chatgpt",
+        "cloudflare_ai", "vercel_ai", "openrouter", "gemma_31b", "gemma_26b",
     ],
     # Sub-agent worker pool (fast MoE Gemma 4 26B primary!)
     "subagent": [
-        "gemma_26b", "groq_fast", "cloudflare_ai", "groq_qwen", "gemma_31b", "openrouter",
+        "gemma_26b", "gemma_31b", "cloudflare_ai", "groq_qwen", "groq_fast", "openrouter",
     ],
 }
 
+
+# ---------------------------------------------------------------------------
+# Zero-Latency Safe Deterministic Math Helper (AST-Whitelisted)
+# Computes exact numeric answers in <1ms to prevent LLM arithmetic errors!
+# ---------------------------------------------------------------------------
+class SafeMathEngine:
+    _FUNCS: dict[str, Callable[..., Any]] = {
+        "sqrt": math.sqrt,
+        "abs": abs,
+        "round": round,
+        "sin": math.sin,
+        "cos": math.cos,
+        "tan": math.tan,
+        "log": math.log10,
+        "log10": math.log10,
+        "ln": math.log,
+        "exp": math.exp,
+        "floor": math.floor,
+        "ceil": math.ceil,
+        "pow": pow,
+        "min": min,
+        "max": max,
+    }
+    _CONSTS: dict[str, float] = {
+        "pi": math.pi,
+        "e": math.e,
+    }
+
+    @classmethod
+    def _eval_node(cls, node: ast.AST) -> float:
+        if isinstance(node, ast.Expression):
+            return cls._eval_node(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return float(node.value)
+        if isinstance(node, ast.Name):
+            key = node.id.lower()
+            if key in cls._CONSTS:
+                return cls._CONSTS[key]
+            raise ValueError(f"Unknown symbol: {node.id}")
+        if isinstance(node, ast.UnaryOp):
+            v = cls._eval_node(node.operand)
+            if isinstance(node.op, ast.UAdd):
+                return +v
+            if isinstance(node.op, ast.USub):
+                return -v
+            raise ValueError("Unsupported unary op")
+        if isinstance(node, ast.BinOp):
+            l = cls._eval_node(node.left)
+            r = cls._eval_node(node.right)
+            if isinstance(node.op, ast.Add):
+                return l + r
+            if isinstance(node.op, ast.Sub):
+                return l - r
+            if isinstance(node.op, ast.Mult):
+                return l * r
+            if isinstance(node.op, ast.Div):
+                if r == 0:
+                    raise ZeroDivisionError("Division by zero")
+                return l / r
+            if isinstance(node.op, ast.FloorDiv):
+                if r == 0:
+                    raise ZeroDivisionError("Division by zero")
+                return float(l // r)
+            if isinstance(node.op, ast.Mod):
+                if r == 0:
+                    raise ZeroDivisionError("Modulo by zero")
+                return l % r
+            if isinstance(node.op, ast.Pow):
+                if abs(r) > 500 or (abs(l) > 1e9 and abs(r) > 4):
+                    raise ValueError("Exponent too large")
+                return float(l ** r)
+            raise ValueError("Unsupported binary op")
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            fname = node.func.id.lower()
+            args = [cls._eval_node(a) for a in node.args]
+            if fname == "factorial":
+                if len(args) != 1 or args[0] < 0 or args[0] > 170 or int(args[0]) != args[0]:
+                    raise ValueError("Factorial out of bounds")
+                return float(math.factorial(int(args[0])))
+            if fname in cls._FUNCS:
+                return float(cls._FUNCS[fname](*args))
+            raise ValueError(f"Unsupported func: {fname}")
+        raise ValueError("Unsupported AST node")
+
+    @classmethod
+    def try_solve(cls, prompt: str) -> Optional[str]:
+        """Extract and deterministically solve a clear numeric math expression if present."""
+        raw = prompt.strip()
+        if not raw or len(raw) > 220:
+            return None
+        # Expand "X% of Y" inline so compound math like "15% of 240 + 2^8" evaluates completely
+        pct_m = re.search(r"(\d+(?:\.\d+)?)\s*%\s*of\s*(\d+(?:\.\d+)?)", raw, re.I)
+        cand = re.sub(
+            r"(\d+(?:\.\d+)?)\s*%\s*of\s*(\d+(?:\.\d+)?)",
+            r"((\1/100)*(\2))",
+            raw,
+            flags=re.I,
+        )
+        # Handle factorial like "12!"
+        cand = re.sub(r"\b(\d{1,3})!", r"factorial(\1)", cand)
+        # Strip leading natural-language wrappers
+        cand = re.sub(
+            r"^(?:what\s+is|whats|what's|calculate|compute|solve|evaluate|find)\s+",
+            "",
+            cand,
+            flags=re.I,
+        ).strip(" ?.=:")
+        cand = cand.replace("^", "**").replace("×", "*").replace("÷", "/")
+        cand = re.sub(r"\bmod\b", "%", cand, flags=re.I)
+
+        # Must contain digits AND at least one operator or math function (avoid bare dates/numbers)
+        if not re.search(r"\d", cand):
+            return None
+        if not re.search(r"[\+\-\*/%]|sqrt|sin|cos|tan|log|ln|factorial|pow", cand, re.I):
+            return None
+        # Only allow clean mathematical characters
+        if not re.fullmatch(r"[0-9\s\.\+\-\*/%\(\),a-zA-Z]+", cand):
+            return None
+        # Reject multi-word prose sentences that happen to have a hyphen (unless clean standalone X% of Y)
+        words = re.findall(r"[a-zA-Z]+", cand)
+        allowed_words = set(cls._FUNCS.keys()) | set(cls._CONSTS.keys()) | {"factorial"}
+        if any(w.lower() not in allowed_words for w in words):
+            if pct_m and not re.search(r"[\+\-\*/\^]|sqrt|sin|cos|tan|log|ln", raw, re.I):
+                p, base = float(pct_m.group(1)), float(pct_m.group(2))
+                val = (p / 100.0) * base
+                fmt = str(int(val)) if abs(val - round(val)) < 1e-9 else f"{val:.6g}"
+                return f"{pct_m.group(1)}% of {pct_m.group(2)} = {fmt}"
+            return None
+
+        try:
+            tree = ast.parse(cand, mode="eval")
+            val = cls._eval_node(tree)
+            if not math.isfinite(val):
+                return None
+            if abs(val - round(val)) < 1e-9 and abs(val) < 1e15:
+                fmt = str(int(round(val)))
+            else:
+                fmt = f"{val:.10g}"
+            return f"{cand.replace('**', '^')} = {fmt}"
+        except Exception:
+            return None
 
 # ---------------------------------------------------------------------------
 # Persistent Quota & Sliding-Window Limiter (RPM / TPM / RPD + 50+ RPD Gate)
@@ -1116,6 +1285,14 @@ ROUTER_QUESTIONS: dict[str, dict[str, Any]] = {
             "long_horizon": "STRICTLY autonomous multi-step cloud sandbox coding or deep multi-page research (Antigravity, 100 RPD).",
         },
     },
+    "needs_math_or_logic_helper": {
+        "type": "noul",
+        "instructions": "Does this prompt involve math, algebra, physics, probability, multi-step logic, or hard reasoning where a specialist reasoning co-pilot should double-check and assist Gemma 4 31B?",
+    },
+    "needs_code_helper": {
+        "type": "noul",
+        "instructions": "Does this prompt involve writing, debugging, optimizing, or designing code (Python, Luau, Scratch, JS, C++, SQL, etc.) where a specialist coding co-pilot should assist Gemma 4 31B?",
+    },
     "complexity_score": {
         "type": "score",
         "instructions": "Rate difficulty from 0 (trivial) to 3 (multi-step autonomous project).",
@@ -1197,6 +1374,8 @@ class RouteDecision:
     complexity: float
     confidence: float
     raw: dict[str, Any] = field(default_factory=dict)
+    needs_math_helper: bool = False
+    needs_code_helper: bool = False
 
 
 @dataclass
@@ -1222,6 +1401,7 @@ class OrchestratorResult:
     escalated: bool
     verified_for_memory: bool
     latency_ms: int
+    helpers_used: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -1430,8 +1610,66 @@ class FlagshipOrchestrator:
     # ------------------------------------------------------------------
     # Stage 1: Smart Front Router (`gemini-decision-2` -> `decision-1` -> heuristic)
     # ------------------------------------------------------------------
+    def _heuristic_signals(self, user_prompt: str) -> dict[str, Any]:
+        low = user_prompt.lower()
+        tool = "none"
+        if re.search(r"https?://\S+", user_prompt):
+            tool = "utility" if any(w in low for w in ("summarize", "summary", "tldr")) else "web_scrape"
+        elif any(w in low for w in ("weather", "forecast", "temperature in")):
+            tool = "weather"
+        elif re.search(r"\b(?:bitcoin|btc|ethereum|eth|solana|dogecoin|crypto\s+price)\b", low):
+            tool = "crypto"
+        elif re.search(r"\b\d+(?:\.\d+)?\s*[a-z]{3}\s+(?:to|in)\s+[a-z]{3}\b", low):
+            tool = "fx"
+        elif any(w in low for w in ("capital of", "population of", "country info")):
+            tool = "country"
+        elif re.search(r"\b(?:anime|manga)\b", low):
+            tool = "anime"
+        elif re.search(r"\b(?:movie|film|tv show)\b", low):
+            tool = "movie"
+        elif re.search(r"\b(?:recipe|how to cook)\b", low):
+            tool = "recipe"
+        elif re.search(r"\bholidays?\b", low):
+            tool = "holidays"
+        elif re.search(r"\b(?:github|repository|repos?)\b", low):
+            tool = "github"
+        elif re.search(r"\bgifs?\b", low):
+            tool = "gif"
+
+        is_code = bool(
+            re.search(
+                r"\b(?:python|luau|roblox|code|coding|script|debug|javascript|html|css|sql|regex|algorithm|function|bug|compile|traceback|java)\b|c\+\+|scratch block",
+                low,
+            )
+        )
+        is_math_hard = (
+            SafeMathEngine.try_solve(user_prompt) is not None
+            or bool(
+                re.search(
+                    r"\b(?:prove|proof|derive|calculus|integral|derivative|equation|theorem|quantum|physics|probability|matrix|solve|compare|analyze|architecture|strategy|riddle)\b|step by step|logic puzzle",
+                    low,
+                )
+            )
+        )
+        needs_web = bool(
+            re.search(
+                r"\b(?:latest|today|news|2026|current|who won|release date|stock|right now|search)\b|price of",
+                low,
+            )
+        )
+        is_long = any(w in low for w in ("deep research", "antigravity", "long horizon", "full report"))
+        return {
+            "tool": tool,
+            "is_code": is_code,
+            "is_math_hard": is_math_hard,
+            "needs_web": needs_web,
+            "is_long": is_long,
+        }
+
     def route_prompt(self, user_prompt: str) -> RouteDecision:
-        est_tok = estimate_tokens(user_prompt) + 450
+        est_tok = estimate_tokens(user_prompt) + 520
+        heur = self._heuristic_signals(user_prompt)
+
         if self.gclient is not None:
             for key in ("decision_2", "decision_1"):
                 ok, _ = self.quota.can_use(key, est_tok)
@@ -1445,34 +1683,56 @@ class FlagshipOrchestrator:
                     )
                     self.quota.record(key, est_tok)
                     ans = res.answers
-                    spam_p = float(self._ans_get(ans["is_spam_or_unsafe"], "noul", 0.0))
-                    search_p = float(self._ans_get(ans["needs_web_search"], "noul", 0.0))
-                    mem_p = float(self._ans_get(ans["needs_memory"], "noul", 0.0))
-                    tool = str(self._ans_get(ans["specialist_tool"], "choice", "none"))
-                    tier = str(self._ans_get(ans["route_tier"], "choice", "chat"))
-                    conf = float(self._ans_get(ans["route_tier"], "confidence", 0.5))
-                    comp = float(self._ans_get(ans["complexity_score"], "score", 1.0))
+                    spam_p = float(self._ans_get(ans.get("is_spam_or_unsafe") if isinstance(ans, dict) else getattr(ans, "is_spam_or_unsafe", None), "noul", 0.0))
+                    search_p = float(self._ans_get(ans.get("needs_web_search") if isinstance(ans, dict) else getattr(ans, "needs_web_search", None), "noul", 0.0))
+                    mem_p = float(self._ans_get(ans.get("needs_memory") if isinstance(ans, dict) else getattr(ans, "needs_memory", None), "noul", 0.0))
+                    math_p = float(self._ans_get(ans.get("needs_math_or_logic_helper") if isinstance(ans, dict) else getattr(ans, "needs_math_or_logic_helper", None), "noul", 0.0))
+                    code_p = float(self._ans_get(ans.get("needs_code_helper") if isinstance(ans, dict) else getattr(ans, "needs_code_helper", None), "noul", 0.0))
+                    tool = str(self._ans_get(ans.get("specialist_tool") if isinstance(ans, dict) else getattr(ans, "specialist_tool", None), "choice", "none"))
+                    tier = str(self._ans_get(ans.get("route_tier") if isinstance(ans, dict) else getattr(ans, "route_tier", None), "choice", "chat"))
+                    conf = float(self._ans_get(ans.get("route_tier") if isinstance(ans, dict) else getattr(ans, "route_tier", None), "confidence", 0.5))
+                    comp = float(self._ans_get(ans.get("complexity_score") if isinstance(ans, dict) else getattr(ans, "complexity_score", None), "score", 1.0))
+
+                    # Boost URL/specialist detection if Decision 2 left tool=="none"
+                    if tool == "none" and heur["tool"] != "none":
+                        tool = heur["tool"]
 
                     blocked = spam_p >= 0.80
                     if blocked:
                         tier = "block"
                     elif tier == "local_agent" and not self.allow_local_pc:
-                        # Public Scratch users can NEVER enter local PC mode!
                         tier = "chat"
                     elif tier == "long_horizon":
                         ag_ok, _ = self.quota.can_use("antigravity", est_tok)
                         if not ag_ok or conf < 0.72 or comp < 2.2:
                             tier = "hard"
 
+                    needs_code = (code_p >= 0.55) or (tier == "code") or heur["is_code"]
+                    needs_math = (math_p >= 0.55) or (tier == "hard") or (comp >= 1.8) or heur["is_math_hard"]
+                    # Allow complementary web search alongside tools when explicitly asking current/live questions
+                    needs_search = (search_p >= 0.58) or (heur["needs_web"] and tool == "none")
+                    if tool != "none" and search_p < 0.80:
+                        needs_search = False
+
                     return RouteDecision(
                         tier=tier,
                         specialist_tool=tool,
-                        needs_search=(search_p >= 0.62) and (tool == "none"),
-                        needs_memory=mem_p >= 0.50,
+                        needs_search=needs_search,
+                        needs_memory=mem_p >= 0.45,
                         is_blocked=blocked,
                         complexity=comp,
                         confidence=conf,
-                        raw={"router": key, "tool": tool, "tier": tier, "search_p": round(search_p, 2), "comp": round(comp, 2)},
+                        raw={
+                            "router": key,
+                            "tool": tool,
+                            "tier": tier,
+                            "search_p": round(search_p, 2),
+                            "math_p": round(math_p, 2),
+                            "code_p": round(code_p, 2),
+                            "comp": round(comp, 2),
+                        },
+                        needs_math_helper=needs_math,
+                        needs_code_helper=needs_code,
                     )
                 except Exception as exc:
                     if self._is_429(exc):
@@ -1482,41 +1742,37 @@ class FlagshipOrchestrator:
 
         # Zero-API Smart Heuristic Fallback
         low = user_prompt.lower()
-        tool = "none"
-        if any(w in low for w in ("weather", "forecast", "temperature in")):
-            tool = "weather"
-        elif any(w in low for w in ("bitcoin", "btc", "ethereum", "eth", "solana", "crypto price")):
-            tool = "crypto"
-        elif re.search(r"\b\d+\s*[a-z]{3}\s+to\s+[a-z]{3}\b", low):
-            tool = "fx"
-        elif "anime" in low or "manga" in low:
-            tool = "anime"
-        elif "movie" in low or "film" in low:
-            tool = "movie"
-        elif "recipe" in low:
-            tool = "recipe"
-        elif "holiday" in low:
-            tool = "holidays"
-        elif "github" in low:
-            tool = "github"
-        elif "gif" in low:
-            tool = "gif"
-
+        tool = heur["tool"]
         tier = "chat"
+        comp = 0.4
         if self.allow_local_pc and any(w in low for w in ("run command", "local file", "workspace", "deploy subagent", "my computer")):
             tier = "local_agent"
-        elif any(w in low for w in ("python", "luau", "code", "script", "debug", "scratch block")):
+            comp = 2.0
+        elif heur["is_long"]:
+            ag_ok, _ = self.quota.can_use("antigravity", est_tok)
+            tier = "long_horizon" if ag_ok else "hard"
+            comp = 2.6
+        elif heur["is_code"]:
             tier = "code"
+            comp = 1.8
+        elif heur["is_math_hard"]:
+            tier = "hard"
+            comp = 2.0
+        elif tool != "none" or heur["needs_web"]:
+            tier = "chat"
+            comp = 1.2
 
         return RouteDecision(
             tier=tier,
             specialist_tool=tool,
-            needs_search=(tool == "none") and any(w in low for w in ("latest", "today", "news", "2026", "current")),
-            needs_memory=True,
+            needs_search=(tool == "none") and heur["needs_web"],
+            needs_memory=len(user_prompt) >= 18,
             is_blocked=False,
-            complexity=1.0,
-            confidence=0.6,
+            complexity=comp,
+            confidence=0.65,
             raw={"router": "heuristic", "tool": tool, "tier": tier},
+            needs_math_helper=heur["is_math_hard"],
+            needs_code_helper=heur["is_code"],
         )
 
     # ------------------------------------------------------------------
@@ -1773,7 +2029,82 @@ class FlagshipOrchestrator:
         return txt
 
     # ------------------------------------------------------------------
+    # Specialist Helper Co-Pilots & Context Distiller (Assist Gemma 4 31B!)
+    # ------------------------------------------------------------------
+    def _run_helper_copilot(self, kind: str, prompt: str, math_note: str = "") -> tuple[str, str]:
+        """Run a specialist peer LLM API in parallel to give Gemma 4 31B verified notes."""
+        if kind == "code":
+            chain = "helper_code"
+            sys_msg = (
+                "You are a specialist coding co-pilot helping Gemma 4 31B answer a user accurately. "
+                "Provide ONLY a concise technical brief (max 180 words): key algorithm/API, working code sketch, "
+                "and top 2 edge cases or bug traps. No fluff."
+            )
+        else:
+            chain = "helper_reasoning"
+            sys_msg = (
+                "You are a specialist math/reasoning co-pilot helping Gemma 4 31B verify a tricky prompt. "
+                "Work through the core logic step-by-step and give ONLY a concise verification brief (max 160 words) "
+                "with final checked result and any subtle trap to avoid. No fluff."
+            )
+        body = sys_msg + (f"\nVERIFIED EXACT MATH: {math_note}" if math_note else "") + f"\nUSER PROMPT: {prompt}"
+        brief, used = self.generate_chain(chain, trim_to_tokens(body, 900), max_output_tokens=240, temperature=0.2)
+        return brief.strip(), used
+
+    def _distill_evidence(self, prompt: str, raw_evidence: str) -> str:
+        """Compress bulky multi-API / web evidence using a fast helper so Gemma 4 stays crisp inside 16K TPM."""
+        if estimate_tokens(raw_evidence) <= 680:
+            return raw_evidence
+        try:
+            distill_prompt = (
+                "Extract ONLY the verified facts, numbers, dates, and URLs from the evidence below that directly "
+                "answer the user prompt. Output compact bullet points under 260 words. Never invent data.\n\n"
+                f"USER PROMPT: {prompt}\n\nRAW EVIDENCE:\n{trim_to_tokens(raw_evidence, 2200)}"
+            )
+            condensed, _ = self.generate_chain("helper_distill", distill_prompt, max_output_tokens=300, temperature=0.1)
+            if condensed and len(condensed.strip()) >= 30:
+                return "DISTILLED LIVE EVIDENCE:\n" + condensed.strip()
+        except Exception as exc:
+            log.debug("Evidence distill skipped (%s)", exc)
+        return trim_to_tokens(raw_evidence, 680)
+
+    def _run_critic_note(self, prompt: str, draft: str, evidence: str, reason: str) -> str:
+        """Ask a peer reasoning/code critic API to pinpoint the exact fix so Gemma 4 31B can rewrite cleanly."""
+        critic_prompt = (
+            "You are a precision fact/logic critic helping Gemma 4 31B fix a draft answer. "
+            f"Auditor flagged: {reason}.\n"
+            f"USER PROMPT: {prompt}\n"
+            + (f"VERIFIED EVIDENCE:\n{trim_to_tokens(evidence, 450)}\n" if evidence else "")
+            + f"GEMMA DRAFT:\n{trim_to_tokens(draft, 300)}\n\n"
+            "In 2-4 short bullet points (max 110 words), state the exact error and the exact correct facts/fix."
+        )
+        note, _ = self.generate_chain("helper_critic", critic_prompt, max_output_tokens=160, temperature=0.1)
+        return note.strip()
+
+    @staticmethod
+    def _tag_gemma_model(base_model: str, helpers_used: list[str]) -> str:
+        """Attach a compact helper tag when Gemma 4 31B was boosted by AUTO helper APIs."""
+        if "gemma-4-31b" not in base_model.lower():
+            return base_model
+        cats: list[str] = []
+        if any(h.startswith("code:") for h in helpers_used):
+            cats.append("code")
+        if any(h.startswith("reasoning:") or h == "exact_math" for h in helpers_used):
+            cats.append("math")
+        if any(h.startswith("api:") for h in helpers_used):
+            cats.append("api")
+        if "web_search" in helpers_used:
+            cats.append("web")
+        if not cats:
+            return base_model
+        if len(cats) >= 2:
+            return f"{base_model}+swarm"
+        return f"{base_model}+{cats[0]}"
+
+    # ------------------------------------------------------------------
     # Master End-to-End Orchestration Pipeline
+    #   - AUTO mode : Gemma 4 31B DEFAULT + Parallel Multi-API Helper Swarm!
+    #   - CHAT mode : Fast, direct Gemma 4 31B conversation (safety + memory)
     # ------------------------------------------------------------------
     def handle(
         self,
@@ -1788,55 +2119,178 @@ class FlagshipOrchestrator:
         if not prompt:
             raise ValueError("Empty prompt")
 
-        # 1. SMART FRONT ROUTING (Decision 2)
+        is_pure_chat = (forced_mode == "chat")
+        is_auto_mode = (forced_mode is None or forced_mode == "auto")
+
+        # 1. SMART FRONT ROUTING & SAFETY GATE (Decision 2 — 0 output tokens)
         route = self.route_prompt(prompt)
-        log.info("Route -> %s", route.raw)
+        log.info("Route -> %s (forced=%s)", route.raw, forced_mode)
 
         if route.is_blocked:
             msg = "Sorry, I can't help with that request."
-            return OrchestratorResult(msg, msg, "decision_2:blocked", route, None, None, False, 0, 0, False, False, False, int((time.perf_counter() - t0) * 1000))
+            return OrchestratorResult(
+                msg, msg, "decision_2:blocked", route, None, None,
+                False, 0, 0, False, False, False,
+                int((time.perf_counter() - t0) * 1000), [],
+            )
 
-        # Honor explicit Scratch ModeDeck lane override (safety gate still ran above!)
+        # Honor explicit non-auto mode overrides if provided (e.g. long_horizon / chat)
         if forced_mode and forced_mode in ("chat", "fast", "code", "hard", "long_horizon"):
             route.tier = forced_mode
 
-        # 2. LIVE SPECIALIST TOOL OR MULTI-ENGINE SEARCH + SEGREGATED MEMORY
-        specialist_data = None
-        specialist_used = None
-        if route.specialist_tool != "none":
-            if on_status:
-                on_status(f"Querying live {route.specialist_tool} API...")
-            specialist_data = self.toolkit.dispatch(route.specialist_tool, prompt)
-            if specialist_data and "error" not in specialist_data and "tool_error" not in specialist_data:
-                specialist_used = route.specialist_tool
-
-        memories = self.retrieve_memory(user_id, prompt) if (route.needs_memory and len(prompt) >= 12) else []
+        helpers_used: list[str] = []
+        specialist_data: Optional[dict[str, Any]] = None
+        specialist_used: Optional[str] = None
+        memories: list[str] = []
         snippets: list[dict[str, str]] = []
-        if (route.needs_search or (route.specialist_tool != "none" and not specialist_used)) and route.tier not in ("long_horizon", "local_agent"):
+        math_solution: Optional[str] = None
+        copilot_brief: str = ""
+        copilot_model: str = ""
+
+        # 2. MODE-AWARE HELPER ORCHESTRATION
+        if is_pure_chat:
+            # CHAT (Gemma 4 31B): Fast direct Gemma 4 31B with lightweight session memory only!
+            if route.needs_memory and len(prompt) >= 12:
+                memories = self.retrieve_memory(user_id, prompt)
+        elif route.tier not in ("long_horizon", "local_agent"):
+            # AUTO / Specialist modes: Summon ALL relevant APIs IN PARALLEL to help Gemma 4 31B!
+            math_solution = SafeMathEngine.try_solve(prompt)
+            if math_solution:
+                helpers_used.append("exact_math")
+
+            want_specialist = route.specialist_tool != "none"
+            want_search = route.needs_search
+            want_memory = route.needs_memory and len(prompt) >= 12
+            want_code_helper = is_auto_mode and (route.needs_code_helper or route.tier == "code")
+            # For math/reasoning: call peer reasoning co-pilot if complex reasoning OR multi-step math (skip if trivial 1-line arithmetic already solved by SafeMathEngine!)
+            want_reasoning_helper = (
+                is_auto_mode
+                and not want_code_helper
+                and (
+                    route.tier == "hard"
+                    or route.complexity >= 1.7
+                    or (route.needs_math_helper and (math_solution is None or len(prompt) > 45))
+                )
+            )
+            # Also handle legacy explicit code/hard forced_mode by still helping Gemma 4 31B
+            if forced_mode == "code":
+                want_code_helper = True
+            elif forced_mode == "hard":
+                want_reasoning_helper = True
+
             if on_status:
-                on_status("Searching web (Tavily/You/CSE/ddgs + Cohere Rerank)...")
-            snippets = self.search_engine.search(prompt, max_results=4)
+                active_tags: list[str] = []
+                if want_specialist:
+                    active_tags.append(route.specialist_tool)
+                if want_search:
+                    active_tags.append("web")
+                if want_code_helper:
+                    active_tags.append("code-ai")
+                elif want_reasoning_helper:
+                    active_tags.append("math-ai")
+                if active_tags:
+                    on_status(f"Helping Gemma4 ({'+'.join(active_tags)})...")
 
-        # Auto-bump large prompts out of Gemma 4's 16K TPM lane into Heavy Tier
-        if route.tier in ("chat", "fast") and estimate_tokens(prompt) > 900:
-            route.tier = "hard"
+            # Parallel fan-out across all selected helper APIs!
+            futures: dict[str, concurrent.futures.Future[Any]] = {}
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=5, thread_name_prefix="g4-helper")
+            try:
+                if want_specialist:
+                    futures["specialist"] = pool.submit(self.toolkit.dispatch, route.specialist_tool, prompt)
+                if want_search:
+                    futures["search"] = pool.submit(self.search_engine.search, prompt, 4)
+                if want_memory:
+                    futures["memory"] = pool.submit(self.retrieve_memory, user_id, prompt)
+                if want_code_helper:
+                    futures["copilot"] = pool.submit(self._run_helper_copilot, "code", prompt, math_solution or "")
+                elif want_reasoning_helper:
+                    futures["copilot"] = pool.submit(self._run_helper_copilot, "reasoning", prompt, math_solution or "")
 
+                helper_deadline = 9.0 if max_latency_s is not None else 18.0
+                if futures:
+                    done, _ = concurrent.futures.wait(futures.values(), timeout=helper_deadline)
+                    if "specialist" in futures and futures["specialist"] in done:
+                        try:
+                            specialist_data = futures["specialist"].result()
+                            if specialist_data and "error" not in specialist_data and "tool_error" not in specialist_data:
+                                specialist_used = route.specialist_tool
+                                helpers_used.append(f"api:{specialist_used}")
+                        except Exception as exc:
+                            log.warning("Specialist helper error: %s", exc)
+                    if "search" in futures and futures["search"] in done:
+                        try:
+                            snippets = futures["search"].result() or []
+                            if snippets:
+                                helpers_used.append("web_search")
+                        except Exception as exc:
+                            log.warning("Search helper error: %s", exc)
+                    if "memory" in futures and futures["memory"] in done:
+                        try:
+                            memories = futures["memory"].result() or []
+                            if memories:
+                                helpers_used.append("memory")
+                        except Exception as exc:
+                            log.warning("Memory helper error: %s", exc)
+                    if "copilot" in futures and futures["copilot"] in done:
+                        try:
+                            copilot_brief, copilot_model = futures["copilot"].result()
+                            if copilot_brief:
+                                kind_tag = "code" if want_code_helper else "reasoning"
+                                helpers_used.append(f"{kind_tag}:{copilot_model}")
+                        except Exception as exc:
+                            log.warning("Co-pilot helper error: %s", exc)
+            finally:
+                pool.shutdown(wait=False)
+
+            # Fallback live web search if specialist tool was requested but returned empty/error
+            if want_specialist and not specialist_used and not snippets:
+                elapsed = time.perf_counter() - t0
+                if max_latency_s is None or elapsed < max_latency_s * 0.45:
+                    if on_status:
+                        on_status("Web fallback -> Gemma4...")
+                    try:
+                        snippets = self.search_engine.search(prompt, max_results=4)
+                        if snippets:
+                            helpers_used.append("web_search")
+                    except Exception as exc:
+                        log.warning("Fallback web search error: %s", exc)
+
+        # Assemble & optionally distill live evidence so Gemma 4 31B gets pure high-signal facts!
         evidence_parts: list[str] = []
-        if specialist_data:
-            evidence_parts.append("LIVE API DATA:\n" + trim_to_tokens(json.dumps(specialist_data, ensure_ascii=False), 360))
+        if math_solution:
+            evidence_parts.append("VERIFIED EXACT MATH (100% deterministic):\n" + math_solution)
+        if specialist_data and specialist_used:
+            evidence_parts.append(
+                f"LIVE {specialist_used.upper()} API DATA:\n"
+                + trim_to_tokens(json.dumps(specialist_data, ensure_ascii=False), 360)
+            )
         if snippets:
-            evidence_parts.append("LIVE WEB SNIPPETS:\n" + trim_to_tokens("\n".join(f"- {s['title']}: {s['snippet']}" for s in snippets), 420))
+            evidence_parts.append(
+                "LIVE WEB SNIPPETS:\n"
+                + trim_to_tokens("\n".join(f"- {s['title']}: {s['snippet']}" for s in snippets), 460)
+            )
         evidence_str = "\n\n".join(evidence_parts)
+        if evidence_str and estimate_tokens(evidence_str) > 680:
+            if max_latency_s is None or (time.perf_counter() - t0) < max_latency_s * 0.50:
+                evidence_str = self._distill_evidence(prompt, evidence_str)
+                helpers_used.append("distill")
 
         def build_packet(max_tok: int, note: str = "") -> str:
             blocks = [
-                "You are Flagship ScratchLLM — sharp, accurate, friendly, and concise (under 650 chars unless writing code). "
-                "Use provided LIVE API DATA or WEB SNIPPETS as ground truth; never fabricate facts."
+                "You are Flagship ScratchLLM powered by Gemma 4 31B — sharp, accurate, friendly, and concise "
+                "(under 650 chars unless writing code). "
+                "Use VERIFIED EXACT MATH, LIVE API DATA, and LIVE WEB SNIPPETS as ground truth; never fabricate facts."
             ]
+            if copilot_brief:
+                blocks.append(
+                    "SPECIALIST CO-PILOT BRIEF (gathered in parallel to assist you — cross-check critically, "
+                    "keep what is right, fix any error, and write one clean final answer):\n"
+                    + trim_to_tokens(copilot_brief, 280)
+                )
             if note:
                 blocks.append("REVISION NOTE: " + note)
             if memories:
-                blocks.append("VERIFIED MEMORY:\n" + trim_to_tokens("\n".join(memories[:3]), 280))
+                blocks.append("VERIFIED MEMORY:\n" + trim_to_tokens("\n".join(memories[:3]), 240))
             if evidence_str:
                 blocks.append(evidence_str)
             blocks.append("USER PROMPT:\n" + prompt)
@@ -1847,6 +2301,8 @@ class FlagshipOrchestrator:
         subagents_spawned = 0
         audit: Optional[AuditDecision] = None
         verified = False
+        reply = ""
+        final_model = ""
 
         # 3A. OWNER-ONLY LOCAL COMMANDER + 26B SUB-AGENTS
         if route.tier == "local_agent" and self.allow_local_pc:
@@ -1854,63 +2310,95 @@ class FlagshipOrchestrator:
             audit = self.audit_draft(prompt, reply, evidence_str)
             verified = audit.action == "pass"
 
-        # 3B. ANTIGRAVITY LONG-HORIZON AGENT (100 RPD)
+        # 3B. ANTIGRAVITY LONG-HORIZON AGENT -> GEMMA 4 31B SYNTHESIS
         elif route.tier == "long_horizon":
             try:
                 raw_ag = self._run_antigravity(prompt, on_status=on_status)
-                comp_prompt = trim_to_tokens(f"Original task: {prompt}\n\nAntigravity output:\n{trim_to_tokens(raw_ag, 950)}\n\nSummarize clearly for the user.", 1_350)
-                reply, _ = self.generate_chain(["gemma_31b", "gemma_26b", "flash_35"], comp_prompt, max_output_tokens=420)
-                final_model = "google:antigravity-preview-09-2026->gemma-4"
+                comp_prompt = trim_to_tokens(
+                    f"Original task: {prompt}\n\nAntigravity research output:\n{trim_to_tokens(raw_ag, 1000)}\n\n"
+                    "Synthesize the clearest, sharpest answer for the user.",
+                    1_450,
+                )
+                reply, _ = self.generate_chain("gemma_primary", comp_prompt, max_output_tokens=460, temperature=0.25)
+                final_model = "google:antigravity-preview-09-2026->gemma-4-31b-it"
+                helpers_used.append("antigravity")
                 verified = True
             except Exception as exc:
-                log.warning("Antigravity failed (%s); falling back to hard lane.", exc)
+                log.warning("Antigravity failed (%s); falling back to Gemma 4 31B + Helper Swarm.", exc)
                 route.tier = "hard"
 
-        # 3C. HEAVY LANE (Flash 3.5 -> 3.1 -> OpenAI -> Z.AI -> Cohere -> HF -> Vercel)
-        if route.tier == "hard":
-            reply, final_model = self.generate_chain("hard", build_packet(7_000), max_output_tokens=700, temperature=0.3)
-            verified = True
-
-        # 3D. CHAT / FAST / CODE LANES + DECISION 1 CROSS-CHECK LOOP
-        elif route.tier in ("chat", "fast", "code"):
-            budget = 1_400 if route.tier == "chat" else 2_200
-            draft, final_model = self.generate_chain(route.tier, build_packet(budget), max_output_tokens=420, temperature=0.4)
-            elapsed = time.perf_counter() - t0
-            if max_latency_s is not None and (elapsed >= max_latency_s * 0.55 or len(prompt) < 12):
-                reply = draft
+        # 3C. FLAGSHIP GEMMA 4 31B SYNTHESIS (DEFAULT FOR ALL CHAT / AUTO / CODE / HARD LANES!)
+        if not reply:
+            # Only bypass Gemma 4 31B if prompt alone exceeds Gemma's safe TPM context (>2400 tokens)
+            if estimate_tokens(prompt) > 2400:
+                reply, final_model = self.generate_chain("heavy_fallback", build_packet(7_000), max_output_tokens=700, temperature=0.25)
                 verified = True
             else:
-                audit = self.audit_draft(prompt, draft, evidence_str)
-                log.info("Audit #1 -> %s", audit.raw)
+                temp = 0.25 if (route.tier in ("code", "hard") or math_solution or copilot_brief) else 0.4
+                max_out = 520 if route.tier in ("code", "hard") else 440
+                budget = 2_400 if (evidence_str or copilot_brief) else 1_500
+                draft, raw_model = self.generate_chain("gemma_primary", build_packet(budget), max_output_tokens=max_out, temperature=temp)
                 elapsed = time.perf_counter() - t0
 
-                if audit.action == "pass" or (max_latency_s is not None and elapsed >= max_latency_s * 0.72):
+                # Skip slow audit on pure trivial greetings or tight latency cap
+                skip_audit = (
+                    (is_pure_chat and len(prompt) < 25)
+                    or (len(prompt) < 12 and not evidence_str and not copilot_brief)
+                    or (max_latency_s is not None and elapsed >= max_latency_s * 0.62)
+                )
+                if skip_audit:
                     reply = draft
+                    final_model = self._tag_gemma_model(raw_model, helpers_used)
                     verified = True
-                elif audit.action == "retry_gemma":
-                    retried = True
-                    retry_chain = ["gemma_26b", "gemma_31b", "groq_fast"] if "31b" in final_model else ["gemma_31b", "gemma_26b", "groq_fast"]
-                    note = f"Fix issue ({audit.reason}) in previous draft: {trim_to_tokens(draft, 150)}"
-                    draft2, final_model = self.generate_chain(retry_chain, build_packet(1_400, note), max_output_tokens=420, temperature=0.25)
-                    if max_latency_s is not None and (time.perf_counter() - t0) >= max_latency_s * 0.80:
-                        reply = draft2
+                else:
+                    audit = self.audit_draft(prompt, draft, evidence_str)
+                    log.info("Audit #1 -> %s", audit.raw)
+                    elapsed = time.perf_counter() - t0
+
+                    if audit.action == "pass" or (max_latency_s is not None and elapsed >= max_latency_s * 0.78):
+                        reply = draft
+                        final_model = self._tag_gemma_model(raw_model, helpers_used)
                         verified = True
-                    else:
-                        audit = self.audit_draft(prompt, draft2, evidence_str)
-                        log.info("Audit #2 -> %s", audit.raw)
-                        if audit.action == "pass" or (max_latency_s is not None and (time.perf_counter() - t0) >= max_latency_s * 0.85):
+                    elif audit.action == "retry_gemma":
+                        retried = True
+                        note = f"Fix issue ({audit.reason}) in previous draft: {trim_to_tokens(draft, 160)}"
+                        draft2, raw_model2 = self.generate_chain("gemma_primary", build_packet(budget, note), max_output_tokens=max_out, temperature=0.2)
+                        if max_latency_s is not None and (time.perf_counter() - t0) >= max_latency_s * 0.86:
                             reply = draft2
+                            final_model = self._tag_gemma_model(raw_model2, helpers_used)
                             verified = True
                         else:
-                            escalated = True
-                            note2 = f"Previous drafts failed audit ({audit.reason}): {trim_to_tokens(draft2, 150)}. Write the accurate final reply."
-                            reply, final_model = self.generate_chain("hard", build_packet(4_500, note2), max_output_tokens=650, temperature=0.2)
-                            verified = True
-                else:
-                    escalated = True
-                    note = f"Auditor flagged serious issue ({audit.reason}) in draft: {trim_to_tokens(draft, 150)}. Write the accurate final reply."
-                    reply, final_model = self.generate_chain("hard", build_packet(4_500, note), max_output_tokens=650, temperature=0.2)
-                    verified = True
+                            audit = self.audit_draft(prompt, draft2, evidence_str)
+                            log.info("Audit #2 -> %s", audit.raw)
+                            if audit.action == "pass" or (max_latency_s is not None and (time.perf_counter() - t0) >= max_latency_s * 0.90):
+                                reply = draft2
+                                final_model = self._tag_gemma_model(raw_model2, helpers_used)
+                                verified = True
+                            else:
+                                escalated = True
+                                note2 = f"Previous drafts failed audit ({audit.reason}): {trim_to_tokens(draft2, 150)}. Write the accurate final reply."
+                                reply, final_model = self.generate_chain("heavy_fallback", build_packet(4_500, note2), max_output_tokens=620, temperature=0.2)
+                                verified = True
+                    else:
+                        # Serious issue flagged: ask Peer Critic API to help Gemma 4 31B fix it cleanly!
+                        retried = True
+                        escalated = True
+                        critic_note = ""
+                        if max_latency_s is None or (time.perf_counter() - t0) < max_latency_s * 0.72:
+                            try:
+                                critic_note = self._run_critic_note(prompt, draft, evidence_str, audit.reason)
+                                if critic_note:
+                                    helpers_used.append("reasoning:critic")
+                            except Exception:
+                                critic_note = ""
+                        if critic_note:
+                            fix_note = f"Critic API found issue ({audit.reason}). Fix instructions: {critic_note}"
+                            reply, raw_fix = self.generate_chain("gemma_primary", build_packet(budget, fix_note), max_output_tokens=max_out, temperature=0.2)
+                            final_model = self._tag_gemma_model(raw_fix, helpers_used)
+                        else:
+                            note = f"Auditor flagged serious issue ({audit.reason}) in draft: {trim_to_tokens(draft, 150)}. Write the accurate final reply."
+                            reply, final_model = self.generate_chain("heavy_fallback", build_packet(4_500, note), max_output_tokens=620, temperature=0.2)
+                        verified = True
 
         # 4. MEMORY POISONING GUARD (Save ONLY verified answers; async on latency-bounded Scratch bridge)
         saved_mem = False
@@ -1940,6 +2428,7 @@ class FlagshipOrchestrator:
             escalated=escalated,
             verified_for_memory=saved_mem,
             latency_ms=int((time.perf_counter() - t0) * 1000),
+            helpers_used=helpers_used,
         )
 
     def full_status(self) -> dict[str, Any]:
