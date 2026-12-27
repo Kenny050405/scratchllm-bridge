@@ -21,20 +21,22 @@ Supported CLOUD_BACKEND values:
 Required files in your GitHub repo:
   1. flagship_scratch_llm.py   (38-API orchestrator, strict 50+ RPD audit)
   2. render_scratch_server.py  (THIS file — Flask /health + /cloud WS + Cloud daemon)
-  3. requirements.txt          (google-genai, scratchattach, ddgs, flask, flask-sock, gunicorn)
+  3. requirements.txt          (google-genai, scratchattach, ddgs, flask, flask-sock, simple-websocket, gunicorn)
 
-Render Free Start Command (MUST use 1 worker so all requests share one live bridge):
+Render Free Start Command (MUST use 1 worker + --threads so WS & HTTP share one live bridge):
     gunicorn --workers 1 --threads 16 --timeout 120 --bind 0.0.0.0:$PORT render_scratch_server:app
 
 Protocol matched 100% byte-for-byte with `ScratchLLM.sb3` v2:
   - 95-char case-sensitive codec (01..95) + rolling session-seeded cipher
   - Mod-97 weighted integrity checksum verified on BOTH Scratch and Python sides
   - Dual-pipe cloud streaming (REQ_0/REQ_1 -> RES_0/RES_1) + ACK retransmission
-  - Live 18-digit TELEMETRY heartbeat every 8 seconds (non-blocking worker threads)
+  - Live 18-digit TELEMETRY heartbeat (5s on Direct WS, 8s on external cloud; non-blocking)
 """
 
 from __future__ import annotations
 
+import importlib.metadata
+import inspect
 import json
 import logging
 import os
@@ -217,11 +219,64 @@ class ScratchCipherCodec:
 
 
 # ---------------------------------------------------------------------------
+# Helpers for WebSocket CORS & Package Diagnostics
+# ---------------------------------------------------------------------------
+def _pkg_version(name: str) -> str:
+    try:
+        return importlib.metadata.version(name)
+    except Exception:
+        return ""
+
+
+def _callable_params(fn: Any) -> set[str]:
+    try:
+        return set(inspect.signature(fn).parameters.keys())
+    except Exception:
+        return set()
+
+
+def _parse_ws_allowed_origins() -> Any:
+    raw = os.getenv("WS_ALLOWED_ORIGINS", "*").strip()
+    if not raw or raw == "*":
+        return "*"
+    items = [part.strip() for part in raw.split(",") if part.strip()]
+    return items if len(items) != 1 else items[0]
+
+
+def _build_ws_server_options(server_cls: Any = None) -> dict[str, Any]:
+    """
+    Build `SOCK_SERVER_OPTIONS` compatible with both legacy `simple-websocket <= 1.1`
+    and `simple-websocket >= 1.2.0` / `flask-sock >= 1.0.0` (which enforce same-origin
+    CORS by default and reject cross-origin TurboWarp clients unless configured).
+    """
+    opts: dict[str, Any] = {"ping_interval": 25}
+    if server_cls is None:
+        try:
+            import simple_websocket  # type: ignore
+
+            server_cls = getattr(simple_websocket, "Server", None)
+        except Exception:
+            server_cls = None
+
+    supported: set[str] = set()
+    if server_cls is not None:
+        supported |= _callable_params(getattr(server_cls, "accept", None))
+        supported |= _callable_params(getattr(server_cls, "__init__", None))
+
+    if "cors_allowed_origins" in supported:
+        opts["cors_allowed_origins"] = _parse_ws_allowed_origins()
+    if "cors_trust_forwarded_headers" in supported:
+        opts["cors_trust_forwarded_headers"] = True
+    return opts
+
+
+# ---------------------------------------------------------------------------
 # 24/7 ScratchLLM Cloud Bridge Server
 # Supports Direct Built-In WebSocket (/cloud) + TurboWarp Cloud + Scratch Cloud
 # ---------------------------------------------------------------------------
 class ScratchLLMCloudServer:
-    HEARTBEAT_INTERVAL_S = 8.0  # Faster than Scratch's 12s hb_loop so ONLINE never flickers
+    HEARTBEAT_INTERVAL_S = 8.0          # Faster than Scratch's 12s hb_loop so ONLINE never flickers
+    DIRECT_HEARTBEAT_INTERVAL_S = 5.0   # Fast Direct WS tick (survives rapid Green Flag restarts)
 
     def __init__(self, orchestrator: FlagshipOrchestrator) -> None:
         self.orch = orchestrator
@@ -239,8 +294,10 @@ class ScratchLLMCloudServer:
         self.total_prompts_handled = 0
         self.scratch_new_scratcher: Optional[bool] = None
         self.direct_ws_enabled = False
+        self.direct_ws_options: dict[str, Any] = {}
         self._events_handler: Any = None
         self._events_active = False
+        self._events_error = ""
         self._last_req0 = ""
         self._last_req1 = ""
         self._recent_packets: dict[tuple[str, str], float] = {}
@@ -250,11 +307,14 @@ class ScratchLLMCloudServer:
         self._pending_parts: dict[tuple[str, int], dict[int, str]] = {}
         self._parts_lock = threading.Lock()
         self._ext_lock = threading.Lock()
+        self._hb_lock = threading.Lock()
         self._running = False
 
         # Direct built-in TurboWarp-compatible WebSocket cloud server state (`/cloud`)
         self._direct_lock = threading.Lock()
         self._direct_clients: dict[Any, threading.Lock] = {}
+        self._direct_total_conns = 0
+        self._direct_last_handshake = ""
         self._direct_vars: dict[str, str] = {
             "REQ_0": "0",
             "REQ_1": "0",
@@ -277,17 +337,26 @@ class ScratchLLMCloudServer:
         clean = ScratchLLMCloudServer._clean_var_name(clean_name)
         return f"☁ {clean}"
 
-    def _send_direct_frame(self, ws: Any, lock: threading.Lock, payload_line: str) -> bool:
+    @classmethod
+    def _encode_ws_set_frame(cls, clean_name: str, digits: str) -> str:
+        # Match TurboWarp cloud-server protocol: compact JSON text frame, no trailing newline
+        return json.dumps(
+            {"method": "set", "name": cls._format_cloud_name(clean_name), "value": digits},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
+    def _send_direct_frame(self, ws: Any, lock: threading.Lock, payload: str) -> bool:
         try:
             with lock:
-                ws.send(payload_line)
+                ws.send(payload)
             return True
         except Exception:
             return False
 
     def _broadcast_direct_var(self, name: str, digits: str) -> None:
         clean = self._clean_var_name(name)
-        frame = json.dumps({"method": "set", "name": self._format_cloud_name(clean), "value": digits}, ensure_ascii=False) + "\n"
+        frame = self._encode_ws_set_frame(clean, digits)
         with self._direct_lock:
             self._direct_vars[clean] = digits
             clients_snapshot = list(self._direct_clients.items())
@@ -309,8 +378,9 @@ class ScratchLLMCloudServer:
         wlock = threading.Lock()
         with self._direct_lock:
             self._direct_clients[ws] = wlock
+            self._direct_total_conns += 1
             client_count = len(self._direct_clients)
-        log.info("Direct /cloud WS client connected (active=%d).", client_count)
+        log.info("Direct /cloud WS client connected (active=%d, total=%d).", client_count, self._direct_total_conns)
 
         try:
             while True:
@@ -332,18 +402,15 @@ class ScratchLLMCloudServer:
                     if method == "handshake":
                         user = str(msg.get("user", "player"))
                         pid = str(msg.get("project_id", self.project_id))
+                        self._direct_last_handshake = f"{user}@{pid}"
                         log.info("Direct /cloud handshake from user=%s project=%s", user, pid)
-                        # Push fresh telemetry immediately so Scratch flips ONLINE in ~1.5s!
-                        if not self._last_telemetry_sent or self._direct_vars.get("TELEMETRY", "0") == "0":
-                            self._publish_telemetry(broadcast_external=False)
+                        # Always generate a fresh tick on handshake so Scratch flips ONLINE in ~1.5s
+                        # even after rapid Stop + Green Flag clicks.
+                        fresh_tele = self._build_telemetry_packet()
+                        self._last_telemetry_sent = fresh_tele
                         with self._direct_lock:
-                            tele = self._direct_vars.get("TELEMETRY", "0")
-                        if tele and tele != "0":
-                            frame = json.dumps(
-                                {"method": "set", "name": self._format_cloud_name("TELEMETRY"), "value": tele},
-                                ensure_ascii=False,
-                            ) + "\n"
-                            self._send_direct_frame(ws, wlock, frame)
+                            self._direct_vars["TELEMETRY"] = fresh_tele
+                        self._send_direct_frame(ws, wlock, self._encode_ws_set_frame("TELEMETRY", fresh_tele))
 
                     elif method in ("set", "create"):
                         clean_name = self._clean_var_name(str(msg.get("name", "")))
@@ -408,43 +475,82 @@ class ScratchLLMCloudServer:
                 log.warning("External cloud set_var(%s) failed: %s", name, exc)
                 raise
 
-    def _safe_get_cloud(self, name: str, transport: str = "external") -> str:
-        if transport == "direct":
-            with self._direct_lock:
-                return self._direct_vars.get(self._clean_var_name(name), "")
+    def _read_external_all_vars(self) -> Optional[dict[str, str]]:
         if self.cloud is None:
-            return ""
-        try:
-            val = self.cloud.get_var(name)
-            return str(val or "")
-        except Exception:
-            return ""
-
-    def _snapshot_external_vars(self) -> dict[str, str]:
-        if self.cloud is None:
-            return {}
+            return None
         try:
             raw = self.cloud.get_all_vars()
             if isinstance(raw, dict):
-                return {str(k): str(v)[:36] for k, v in raw.items()}
+                return {self._clean_var_name(str(k)): str(v or "") for k, v in raw.items()}
         except Exception:
             pass
-        return {}
+        return None
+
+    def _safe_get_cloud(self, name: str, transport: str = "external") -> str:
+        clean = self._clean_var_name(name)
+        if transport == "direct":
+            with self._direct_lock:
+                return self._direct_vars.get(clean, "")
+        if self.cloud is None:
+            return ""
+        try:
+            val = self.cloud.get_var(clean)
+            if val is not None and str(val) != "":
+                return str(val)
+        except Exception:
+            pass
+        all_vars = self._read_external_all_vars()
+        if all_vars is not None:
+            return all_vars.get(clean, "")
+        return ""
+
+    def _read_external_reqs(self) -> tuple[str, str]:
+        """Read REQ_0 and REQ_1 preferring get_all_vars() (matches /health cloud_vars_seen)."""
+        all_vars = self._read_external_all_vars()
+        if all_vars is not None:
+            req0 = all_vars.get("REQ_0", "")
+            req1 = all_vars.get("REQ_1", "")
+            if req0 or req1:
+                return req0, req1
+        return (
+            self._safe_get_cloud("REQ_0", transport="external"),
+            self._safe_get_cloud("REQ_1", transport="external"),
+        )
+
+    def _snapshot_external_vars(self) -> dict[str, str]:
+        all_vars = self._read_external_all_vars()
+        if all_vars is None:
+            return {}
+        return {k: v[:36] for k, v in all_vars.items()}
 
     def _build_telemetry_packet(self) -> str:
-        self._heartbeat_tick = (self._heartbeat_tick + 1) % 9999
-        if self._heartbeat_tick == 0:
-            self._heartbeat_tick = 1
+        with self._hb_lock:
+            self._heartbeat_tick = (self._heartbeat_tick + 1) % 9999
+            if self._heartbeat_tick == 0:
+                self._heartbeat_tick = 1
+            tick = self._heartbeat_tick
         g31_left = max(0, MODELS["gemma_31b"].rpd - self.orch.quota.daily_count("gemma_31b"))
         d2_left = max(0, MODELS["decision_2"].rpd - self.orch.quota.daily_count("decision_2"))
         lat = min(9999, max(0, self._last_latency_ms))
-        return f"{self._heartbeat_tick:04d}{g31_left:05d}{d2_left:05d}{lat:04d}"
+        return f"{tick:04d}{g31_left:05d}{d2_left:05d}{lat:04d}"
 
     def _publish_telemetry(self, broadcast_external: bool = True) -> None:
         pkt = self._build_telemetry_packet()
         self._last_telemetry_sent = pkt
         transport = "both" if broadcast_external else "direct"
         self._safe_set_cloud("TELEMETRY", pkt, transport=transport)
+
+    def _direct_heartbeat_loop(self) -> None:
+        """Independent 5-second heartbeat for Direct /cloud WS clients (never blocked by external cloud)."""
+        while self._running:
+            time.sleep(self.DIRECT_HEARTBEAT_INTERVAL_S)
+            with self._direct_lock:
+                has_clients = bool(self._direct_clients)
+            if has_clients:
+                try:
+                    self._publish_telemetry(broadcast_external=False)
+                except Exception:
+                    pass
 
     def _stream_packets_with_ack(self, session_id: int, packets: list[str], transport: str) -> None:
         """
@@ -646,7 +752,11 @@ class ScratchLLMCloudServer:
     def _start_external_events(self) -> None:
         """Attach real-time scratchattach WebSocket cloud listener alongside polling."""
         self._stop_external_events()
-        if self.cloud is None or not hasattr(self.cloud, "events"):
+        self._events_error = ""
+        if self.cloud is None:
+            return
+        if not hasattr(self.cloud, "events"):
+            self._events_error = f"{type(self.cloud).__name__} has no .events() method (using polling)"
             return
         try:
             events = self.cloud.events()
@@ -658,20 +768,29 @@ class ScratchLLMCloudServer:
                 if vname in ("REQ_0", "REQ_1"):
                     self._ingest_request_packet(vname, vval, transport="external", from_event=True)
 
-            try:
-                events.start(thread=True, ignore_exceptions=True)
-            except TypeError:
-                events.start(thread=True)
+            start_params = _callable_params(getattr(events, "start", None))
+            start_kwargs: dict[str, Any] = {}
+            if "thread" in start_params:
+                start_kwargs["thread"] = True
+            if "ignore_exceptions" in start_params:
+                start_kwargs["ignore_exceptions"] = True
+
+            if start_kwargs:
+                events.start(**start_kwargs)
+            else:
+                # If start() is blocking without a thread kwarg, run it in a daemon thread
+                threading.Thread(target=events.start, name="scratchattach-events", daemon=True).start()
+
             self._events_handler = events
             self._events_active = True
             log.info("Attached live %s cloud events listener for REQ_0/REQ_1.", self.cloud_backend)
         except Exception as exc:
             self._events_active = False
+            self._events_error = f"{type(exc).__name__}: {exc}"[:160]
             log.warning("Could not start cloud events listener (falling back to polling): %s", exc)
 
     def _poll_once(self) -> None:
-        req0 = self._safe_get_cloud("REQ_0", transport="external")
-        req1 = self._safe_get_cloud("REQ_1", transport="external")
+        req0, req1 = self._read_external_reqs()
         if req0:
             self._ingest_request_packet("REQ_0", req0, transport="external", from_event=False)
         if req1:
@@ -679,6 +798,8 @@ class ScratchLLMCloudServer:
 
     def run_forever(self) -> None:
         self._running = True
+        # Start independent 5s heartbeat thread for Direct /cloud WS clients
+        threading.Thread(target=self._direct_heartbeat_loop, name="direct-ws-hb", daemon=True).start()
         last_hb = 0.0
         while self._running:
             try:
@@ -697,8 +818,9 @@ class ScratchLLMCloudServer:
                 if self.cloud is None:
                     self.cloud = self._connect_cloud()
                     self.connect_stage = "syncing_vars"
-                    self._last_req0 = re.sub(r"\D", "", self._safe_get_cloud("REQ_0", transport="external"))
-                    self._last_req1 = re.sub(r"\D", "", self._safe_get_cloud("REQ_1", transport="external"))
+                    init_req0, init_req1 = self._read_external_reqs()
+                    self._last_req0 = re.sub(r"\D", "", init_req0)
+                    self._last_req1 = re.sub(r"\D", "", init_req1)
                     self._start_external_events()
                     self.connected = True
                     self.connect_stage = "online"
@@ -725,7 +847,6 @@ class ScratchLLMCloudServer:
                 self.cloud = None
                 self.last_error = str(exc)[:140]
                 log.warning("Cloud loop error (%s); retrying in 8s...", exc)
-                # Still keep direct /cloud WS telemetry ticking even while external cloud retries!
                 if time.time() - last_hb >= self.HEARTBEAT_INTERVAL_S:
                     self._publish_telemetry(broadcast_external=False)
                     last_hb = time.time()
@@ -734,6 +855,8 @@ class ScratchLLMCloudServer:
     def health_summary(self, host: str = "") -> dict[str, Any]:
         with self._direct_lock:
             ws_clients = len(self._direct_clients)
+            ws_total = self._direct_total_conns
+            ws_last_hs = self._direct_last_handshake
             direct_tele = self._direct_vars.get("TELEMETRY", "0")
         ws_url = f"wss://{host}/cloud" if host else ""
         tw_direct_url = (
@@ -750,8 +873,13 @@ class ScratchLLMCloudServer:
             "connect_stage": self.connect_stage,
             "direct_ws_enabled": self.direct_ws_enabled,
             "direct_ws_clients": ws_clients,
+            "direct_ws_total_conns": ws_total,
+            "direct_ws_last_handshake": ws_last_hs,
+            "direct_ws_options": self.direct_ws_options,
             "direct_ws_url": ws_url,
             "turbowarp_direct_url": tw_direct_url,
+            "flask_sock_version": _pkg_version("flask-sock"),
+            "simple_websocket_version": _pkg_version("simple-websocket"),
             "thread_alive": bool(_THREAD is not None and _THREAD.is_alive()),
             "worker_pid": os.getpid(),
             "heartbeat_tick": self._heartbeat_tick,
@@ -759,6 +887,7 @@ class ScratchLLMCloudServer:
             "cloud_vars_seen": self._snapshot_external_vars(),
             "scratch_new_scratcher": self.scratch_new_scratcher,
             "events_listener_active": self._events_active,
+            "events_listener_error": self._events_error,
             "prompts_handled": self.total_prompts_handled,
             "last_prompt_seen": self.last_prompt_seen,
             "last_reply_preview": self.last_reply_preview,
@@ -803,45 +932,62 @@ def create_app() -> Any:
     from flask import Flask, Response, jsonify, request  # type: ignore
 
     app = Flask(__name__)
-    # Keep Render WebSockets alive across reverse-proxy idle timeouts
-    app.config["SOCK_SERVER_OPTIONS"] = {"ping_interval": 25}
+    ws_server_options = _build_ws_server_options()
+    app.config["SOCK_SERVER_OPTIONS"] = ws_server_options
 
     _, init_bridge = ensure_bridge_started(start_thread=False)
 
-    # Optional native Direct Cloud WebSocket host (`/cloud`) via flask-sock
+    # Native Direct Cloud WebSocket host (`/cloud`) via flask-sock
     ws_enabled = False
     try:
         from flask_sock import Sock  # type: ignore
 
-        sock = Sock(app)
+        sock_init_params = _callable_params(Sock.__init__)
+        sock_kwargs: dict[str, Any] = {}
+        if "cors_allowed_origins" in sock_init_params and "cors_allowed_origins" in ws_server_options:
+            sock_kwargs["cors_allowed_origins"] = ws_server_options["cors_allowed_origins"]
+        if "cors_trust_forwarded_headers" in sock_init_params and "cors_trust_forwarded_headers" in ws_server_options:
+            sock_kwargs["cors_trust_forwarded_headers"] = ws_server_options["cors_trust_forwarded_headers"]
 
-        @sock.route("/cloud")
+        sock = Sock(app, **sock_kwargs)
+        route_params = _callable_params(sock.route)
+        route_kwargs: dict[str, Any] = {}
+        if "cors_allowed_origins" in route_params and "cors_allowed_origins" in ws_server_options:
+            route_kwargs["cors_allowed_origins"] = ws_server_options["cors_allowed_origins"]
+
+        @sock.route("/cloud", **route_kwargs)
         def direct_cloud_ws(ws: Any) -> None:
             _, bridge = ensure_bridge_started(start_thread=True)
             bridge.direct_ws_enabled = True
+            bridge.direct_ws_options = ws_server_options
             bridge.handle_direct_ws(ws)
 
-        @sock.route("/cloud/")
+        @sock.route("/cloud/", **route_kwargs)
         def direct_cloud_ws_slash(ws: Any) -> None:
             _, bridge = ensure_bridge_started(start_thread=True)
             bridge.direct_ws_enabled = True
+            bridge.direct_ws_options = ws_server_options
             bridge.handle_direct_ws(ws)
 
         ws_enabled = True
+        log.info("Direct /cloud WS enabled with options=%s", ws_server_options)
     except ImportError:
-        log.warning("flask-sock not installed; add `flask-sock>=0.7.0` to requirements.txt to enable Direct /cloud WS.")
+        log.warning("flask-sock not installed; add `flask-sock>=1.0.0` to requirements.txt to enable Direct /cloud WS.")
 
     init_bridge.direct_ws_enabled = ws_enabled
+    init_bridge.direct_ws_options = ws_server_options
 
     @app.before_request
     def _ensure_worker_bridge() -> None:
         _, bridge = ensure_bridge_started(start_thread=True)
         bridge.direct_ws_enabled = ws_enabled
+        bridge.direct_ws_options = ws_server_options
 
     @app.get("/")
     def index() -> Any:
         _, bridge = ensure_bridge_started(start_thread=True)
         bridge.direct_ws_enabled = ws_enabled
+        bridge.direct_ws_options = ws_server_options
         h = bridge.health_summary(host=request.host)
         dot = "#22C55E" if h["bridge_connected"] else "#F59E0B"
         state = "ONLINE" if h["bridge_connected"] else "CONNECTING"
@@ -884,12 +1030,14 @@ a{{color:#60A5FA;text-decoration:none}}
     def health() -> Any:
         _, bridge = ensure_bridge_started(start_thread=True)
         bridge.direct_ws_enabled = ws_enabled
+        bridge.direct_ws_options = ws_server_options
         return jsonify(bridge.health_summary(host=request.host))
 
     @app.get("/status")
     def status() -> Any:
         orch, bridge = ensure_bridge_started(start_thread=True)
         bridge.direct_ws_enabled = ws_enabled
+        bridge.direct_ws_options = ws_server_options
         return jsonify({
             "bridge": bridge.health_summary(host=request.host),
             "orchestrator": orch.full_status(),
