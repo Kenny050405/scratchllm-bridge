@@ -1,5 +1,12 @@
 google-genai>=3.2.0
+
 scratchattach>=2.2.0
+
 ddgs>=7.0.0
+
 flask>=3.0.0
+
+flask-sock>=0.7.0
+
 gunicorn>=22.0.0
+
