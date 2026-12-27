@@ -222,6 +222,7 @@ class ScratchLLMCloudServer:
         self.cloud_backend = os.getenv("CLOUD_BACKEND", "scratch").strip().lower()
         self.cloud: Any = None
         self.connected = False
+        self.connect_stage = "idle"
         self.last_error = ""
         self.started_at = time.time()
         self.total_prompts_handled = 0
@@ -233,18 +234,27 @@ class ScratchLLMCloudServer:
         self._running = False
 
     def _connect_cloud(self) -> Any:
+        import warnings
         import scratchattach as sa  # type: ignore
 
+        warn_cls = getattr(sa, "LoginDataWarning", None)
+        if warn_cls is not None:
+            warnings.filterwarnings("ignore", category=warn_cls)
+
         if self.cloud_backend == "turbowarp":
+            self.connect_stage = "connecting_turbowarp"
             log.info("Connecting to TurboWarp Cloud for project %s...", self.project_id)
             return sa.get_tw_cloud(self.project_id)
 
         session_id = os.getenv("SCRATCH_SESSION_ID", "").strip()
         username = os.getenv("SCRATCH_USERNAME", "").strip()
         if not session_id or not username:
+            self.connect_stage = "missing_credentials"
             raise RuntimeError("Missing SCRATCH_SESSION_ID or SCRATCH_USERNAME environment variable.")
+        self.connect_stage = "logging_in"
         log.info("Connecting to Scratch Cloud for project %s as %s...", self.project_id, username)
         session = sa.login_by_id(session_id, username=username)
+        self.connect_stage = "connecting_cloud"
         return session.connect_cloud(self.project_id)
 
     def _safe_set_cloud(self, name: str, value: str) -> None:
@@ -409,9 +419,11 @@ class ScratchLLMCloudServer:
             try:
                 if self.cloud is None:
                     self.cloud = self._connect_cloud()
+                    self.connect_stage = "syncing_vars"
                     self._last_req0 = self._safe_get_cloud("REQ_0")
                     self._last_req1 = self._safe_get_cloud("REQ_1")
                     self.connected = True
+                    self.connect_stage = "online"
                     self.last_error = ""
                     log.info("ScratchLLM 24/7 Cloud Bridge ONLINE for project %s!", self.project_id)
 
@@ -425,6 +437,7 @@ class ScratchLLMCloudServer:
                 self._running = False
             except Exception as exc:
                 self.connected = False
+                self.connect_stage = "retrying"
                 self.cloud = None
                 self.last_error = str(exc)[:140]
                 log.warning("Cloud loop error (%s); retrying in 8s...", exc)
@@ -438,6 +451,9 @@ class ScratchLLMCloudServer:
             "project_url": f"https://scratch.mit.edu/projects/{self.project_id}/",
             "cloud_backend": self.cloud_backend,
             "bridge_connected": self.connected,
+            "connect_stage": self.connect_stage,
+            "thread_alive": bool(_THREAD is not None and _THREAD.is_alive()),
+            "worker_pid": os.getpid(),
             "heartbeat_tick": self._heartbeat_tick,
             "prompts_handled": self.total_prompts_handled,
             "last_latency_ms": self._last_latency_ms,
@@ -453,18 +469,24 @@ _BOOT_LOCK = threading.Lock()
 _ORCH: Optional[FlagshipOrchestrator] = None
 _BRIDGE: Optional[ScratchLLMCloudServer] = None
 _THREAD: Optional[threading.Thread] = None
+_STARTED_PID: Optional[int] = None
 
 
-def ensure_bridge_started() -> tuple[FlagshipOrchestrator, ScratchLLMCloudServer]:
-    global _ORCH, _BRIDGE, _THREAD
+def ensure_bridge_started(start_thread: bool = True) -> tuple[FlagshipOrchestrator, ScratchLLMCloudServer]:
+    global _ORCH, _BRIDGE, _THREAD, _STARTED_PID
+    cur_pid = os.getpid()
     with _BOOT_LOCK:
-        if _ORCH is None:
+        # Reset cleanly if Gunicorn forked a new worker process after import
+        if _ORCH is None or (_STARTED_PID is not None and _STARTED_PID != cur_pid):
             load_dotenv_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
             # PUBLIC-SAFE: Local PC Commander is HARD-DISABLED on hosted cloud bridge!
             _ORCH = FlagshipOrchestrator(allow_local_pc=False)
             _BRIDGE = ScratchLLMCloudServer(_ORCH)
-        if _THREAD is None or not _THREAD.is_alive():
+            _THREAD = None
+            _STARTED_PID = cur_pid
+        if start_thread and (_THREAD is None or not _THREAD.is_alive()):
             if os.getenv("DISABLE_CLOUD_THREAD", "0") != "1":
+                _STARTED_PID = cur_pid
                 _THREAD = threading.Thread(target=_BRIDGE.run_forever, name="scratchllm-cloud", daemon=True)
                 _THREAD.start()
         return _ORCH, _BRIDGE  # type: ignore[return-value]
@@ -474,10 +496,17 @@ def create_app() -> Any:
     from flask import Flask, Response, jsonify  # type: ignore
 
     app = Flask(__name__)
-    orch, bridge = ensure_bridge_started()
+    # Initialize objects without pre-fork thread; start/verify thread inside the active worker on first request
+    # (Render's own boot health check hits GET / immediately, and before_request keeps it fork-safe even under --preload!)
+    ensure_bridge_started(start_thread=False)
+
+    @app.before_request
+    def _ensure_worker_bridge() -> None:
+        ensure_bridge_started(start_thread=True)
 
     @app.get("/")
     def index() -> Any:
+        _, bridge = ensure_bridge_started(start_thread=True)
         h = bridge.health_summary()
         dot = "#22C55E" if h["bridge_connected"] else "#F59E0B"
         state = "ONLINE" if h["bridge_connected"] else "CONNECTING"
@@ -509,10 +538,12 @@ a{{color:#60A5FA;text-decoration:none}}
 
     @app.get("/health")
     def health() -> Any:
+        _, bridge = ensure_bridge_started(start_thread=True)
         return jsonify(bridge.health_summary())
 
     @app.get("/status")
     def status() -> Any:
+        orch, bridge = ensure_bridge_started(start_thread=True)
         return jsonify({
             "bridge": bridge.health_summary(),
             "orchestrator": orch.full_status(),
