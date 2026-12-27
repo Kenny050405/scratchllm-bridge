@@ -194,6 +194,16 @@ class ScratchCipherCodec:
     def model_to_badge(final_model: str) -> str:
         low = final_model.lower()
         if "gemma-4-31b" in low:
+            if "+swarm" in low:
+                return "17"
+            if "+code" in low:
+                return "16"
+            if "+math" in low:
+                return "15"
+            if "+api" in low:
+                return "14"
+            if "+web" in low:
+                return "13"
             return "01"
         if "gemma-4-26b" in low:
             return "02"
@@ -633,7 +643,7 @@ class ScratchLLMCloudServer:
 
         try:
             # Stay safely under ScratchLLM.sb3's 28s timeout unless Antigravity long_horizon (180s)
-            latency_cap = None if mode == "long_horizon" else 18.0
+            latency_cap = None if mode == "long_horizon" else 24.0
             res = self.orch.handle(
                 prompt_text,
                 user_id=f"scratch_{session_id}",
@@ -662,7 +672,7 @@ class ScratchLLMCloudServer:
                 res.final_model,
                 res.latency_ms,
                 len(packets),
-                res.specialist_used,
+                f"{res.specialist_used or 'none'} helpers={','.join(getattr(res, 'helpers_used', []) or ['none'])}",
             )
         except Exception as exc:
             err_str = str(exc).replace("\n", " ").strip()
@@ -860,7 +870,7 @@ class ScratchLLMCloudServer:
             direct_tele = self._direct_vars.get("TELEMETRY", "0")
         ws_url = f"wss://{host}/cloud" if host else ""
         tw_direct_url = (
-            f"https://turbowarp.org/{self.project_id}?cloud_host={ws_url}" if ws_url else ""
+            f"https://turbowarp.org/{self.project_id}?cloud_host={ws_url}&hqpen" if ws_url else ""
         )
         return {
             "ok": True,
