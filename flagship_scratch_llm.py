@@ -220,6 +220,24 @@ def build_model_catalog() -> dict[str, ModelSpec]:
             api_key_env="GROQ_API_KEY",
             rpd_note="100 RPD free (Dec 2026 active reasoning model)",
         ),
+        # --- xAI Grok (Fallback & Peer Reasoning — supports XAI_API_KEY or GROK_API_KEY) ---
+        "xai_grok": ModelSpec(
+            "xai", os.getenv("XAI_MODEL", "grok-3-mini"), 30, 60_000, 500,
+            protocol="openai_compat",
+            base_url_env="XAI_BASE_URL",
+            default_base_url="https://api.x.ai/v1",
+            api_key_env="XAI_API_KEY",
+            rpd_note="xAI Grok fallback (XAI_API_KEY / GROK_API_KEY)",
+        ),
+        # --- Cerebras Cloud (Ultra-fast Inference Fallback) ---
+        "cerebras_ai": ModelSpec(
+            "cerebras", os.getenv("CEREBRAS_MODEL", "llama-3.3-70b"), 30, 60_000, 1000,
+            protocol="openai_compat",
+            base_url_env="CEREBRAS_BASE_URL",
+            default_base_url="https://api.cerebras.ai/v1",
+            api_key_env="CEREBRAS_API_KEY",
+            rpd_note="Cerebras Cloud ultra-fast fallback (1K RPD)",
+        ),
         # --- Cloudflare Workers AI (10,000 Free Neurons/day -> ~600-750 RPD on Gemma 4 26B / GLM 4.7 Flash) ---
         "cloudflare_ai": ModelSpec(
             "cloudflare", "@cf/google/gemma-4-26b-a4b-it", 300, 40_000, 500,
@@ -348,59 +366,72 @@ def build_model_catalog() -> dict[str, ModelSpec]:
 
 MODELS = build_model_catalog()
 
+
+def get_spec_api_key(spec: ModelSpec) -> str:
+    if not spec.api_key_env:
+        return ""
+    val = os.getenv(spec.api_key_env, "").strip()
+    if not val and spec.api_key_env == "XAI_API_KEY":
+        val = os.getenv("GROK_API_KEY", "").strip()
+    return val
+
 # Gemma-4-31B-First Routing & Helper Swarm Lanes — EVERY default entry is verified >= 50 RPD!
 # Gemma 4 31B is ALWAYS the primary default brain; Groq, Flash Lite, Z.AI, Kilo, OpenCode,
 # Cloudflare, and Specialist APIs act as parallel helper co-pilots & failovers to boost Gemma 4 31B!
 ROUTING_CHAINS: dict[str, list[str]] = {
-    # Primary Flagship Brain (Default EVERYWHERE — Gemma 4 31B #1, NEVER Groq Cloud first!)
+    # #1 DEFAULT BRAIN EVERYWHERE: Gemma 4 31B -> Gemma 4 26B -> Groq + xAI Grok + Cerebras + Flash + ALL other AIs!
     "gemma_primary": [
-        "gemma_31b", "gemma_26b", "openrouter", "cloudflare_ai",
-        "flash_35", "zai_glm", "groq_qwen", "groq_fast",
-        "cloudflare_glm", "free_ai", "apinext", "arena_ai", "requesty",
+        "gemma_31b", "gemma_26b",
+        "groq_120b", "groq_qwen", "groq_fast", "xai_grok", "cerebras_ai",
+        "flash_35", "flash_31", "openrouter", "cloudflare_ai", "zai_glm", "cloudflare_glm",
+        "kilo_primary", "kilo_legacy", "opencode", "openai_chatgpt", "vercel_ai",
+        "requesty", "apinext", "arena_ai", "free_ai",
     ],
-    # Direct Chat (Gemma 4 31B #1)
     "chat": [
-        "gemma_31b", "gemma_26b", "openrouter", "cloudflare_ai",
-        "flash_35", "cloudflare_glm", "zai_glm", "groq_qwen", "groq_fast",
-        "free_ai", "apinext", "arena_ai", "requesty",
+        "gemma_31b", "gemma_26b",
+        "groq_120b", "groq_qwen", "groq_fast", "xai_grok", "cerebras_ai",
+        "flash_35", "flash_31", "openrouter", "cloudflare_ai", "cloudflare_glm", "zai_glm",
+        "kilo_primary", "kilo_legacy", "opencode", "openai_chatgpt", "vercel_ai",
+        "requesty", "apinext", "arena_ai", "free_ai",
     ],
-    # Quick replies — STILL Gemma 4 31B #1 (never hijacked by Groq Cloud!)
     "fast": [
-        "gemma_31b", "gemma_26b", "openrouter", "cloudflare_ai",
-        "flash_35", "groq_fast", "groq_qwen", "zai_glm",
+        "gemma_31b", "gemma_26b",
+        "groq_fast", "cerebras_ai", "xai_grok", "groq_qwen", "groq_120b",
+        "flash_35", "openrouter", "cloudflare_ai", "zai_glm", "openai_chatgpt",
     ],
-    # Coding & debugging — Gemma 4 31B #1 (coding APIs assist via helper_code + act as failover)
     "code": [
-        "gemma_31b", "gemma_26b", "groq_qwen", "zai_glm", "kilo_primary", "kilo_legacy",
-        "opencode", "cloudflare_glm", "flash_35", "openai_chatgpt", "openrouter",
+        "gemma_31b", "gemma_26b",
+        "groq_qwen", "groq_120b", "xai_grok", "cerebras_ai", "zai_glm",
+        "kilo_primary", "kilo_legacy", "opencode", "cloudflare_glm", "flash_35", "openai_chatgpt", "openrouter",
     ],
-    # Hard reasoning / deep analysis — Gemma 4 31B synthesizes with helper_reasoning brief
     "hard": [
-        "gemma_31b", "flash_35", "flash_31", "groq_120b", "zai_glm",
-        "cloudflare_ai", "openai_chatgpt", "vercel_ai", "openrouter", "gemma_26b",
+        "gemma_31b", "gemma_26b",
+        "groq_120b", "xai_grok", "flash_35", "flash_31", "cerebras_ai",
+        "groq_qwen", "zai_glm", "cloudflare_ai", "openai_chatgpt", "vercel_ai", "openrouter",
     ],
-    # Specialist Helper Co-Pilot Lanes (used in AUTO mode to actively ASSIST Gemma 4 31B!)
+    # Parallel AUTO Helper Co-Pilot Lanes (assist Gemma 4 31B in parallel; NEVER replace Gemma 4 as default!)
     "helper_reasoning": [
-        "flash_35", "flash_31", "groq_120b", "zai_glm", "groq_qwen",
-        "openai_chatgpt", "cloudflare_glm", "vercel_ai", "gemma_26b",
+        "flash_35", "flash_31", "groq_120b", "xai_grok", "cerebras_ai",
+        "zai_glm", "groq_qwen", "openai_chatgpt", "cloudflare_glm", "vercel_ai", "gemma_26b",
     ],
     "helper_code": [
-        "groq_qwen", "zai_glm", "kilo_primary", "kilo_legacy", "opencode",
-        "flash_35", "groq_120b", "cloudflare_glm", "openai_chatgpt", "gemma_26b",
+        "groq_qwen", "zai_glm", "xai_grok", "kilo_primary", "kilo_legacy", "opencode",
+        "flash_35", "groq_120b", "cerebras_ai", "cloudflare_glm", "openai_chatgpt", "gemma_26b",
     ],
     "helper_distill": [
-        "gemma_26b", "groq_fast", "cloudflare_ai", "cloudflare_glm", "flash_35", "zai_glm",
+        "gemma_26b", "groq_fast", "cerebras_ai", "cloudflare_ai", "cloudflare_glm", "flash_35", "zai_glm", "xai_grok",
     ],
     "helper_critic": [
-        "flash_35", "groq_120b", "groq_qwen", "flash_31", "zai_glm", "gemma_26b",
+        "flash_35", "groq_120b", "xai_grok", "groq_qwen", "flash_31", "cerebras_ai", "zai_glm", "gemma_26b",
     ],
     "heavy_fallback": [
-        "flash_35", "flash_31", "groq_120b", "zai_glm", "openai_chatgpt",
-        "cloudflare_ai", "vercel_ai", "openrouter", "gemma_31b", "gemma_26b",
+        "groq_120b", "xai_grok", "flash_35", "flash_31", "cerebras_ai", "groq_qwen", "groq_fast",
+        "zai_glm", "openai_chatgpt", "cloudflare_ai", "cloudflare_glm", "vercel_ai", "openrouter",
+        "kilo_primary", "kilo_legacy", "opencode", "requesty", "apinext", "arena_ai", "free_ai",
+        "gemma_31b", "gemma_26b",
     ],
-    # Sub-agent worker pool (fast MoE Gemma 4 26B primary!)
     "subagent": [
-        "gemma_26b", "gemma_31b", "cloudflare_ai", "groq_qwen", "groq_fast", "openrouter",
+        "gemma_26b", "gemma_31b", "groq_qwen", "groq_fast", "cerebras_ai", "xai_grok", "cloudflare_ai", "openrouter",
     ],
 }
 
@@ -600,7 +631,7 @@ class QuotaManager:
         spec = MODELS[key]
         if not spec.api_key_env:
             return True
-        if not os.getenv(spec.api_key_env, "").strip():
+        if not get_spec_api_key(spec):
             return False
         if spec.protocol == "cloudflare_ai" and not os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip():
             return False
@@ -1502,7 +1533,7 @@ class FlagshipOrchestrator:
                 text = re.sub(r"<\|channel>thought[\s\S]*?<channel\|>", "", text).strip()
             return text
 
-        api_key = os.getenv(spec.api_key_env, "").strip()
+        api_key = get_spec_api_key(spec)
         if not api_key:
             raise RuntimeError(f"Missing {spec.api_key_env}")
 
@@ -1519,6 +1550,7 @@ class FlagshipOrchestrator:
                     "temperature": temperature,
                     "max_tokens": max_output_tokens,
                 },
+                timeout=14.0,
             )
             return str(data["choices"][0]["message"]["content"]).strip()
 
@@ -1533,6 +1565,7 @@ class FlagshipOrchestrator:
                     "temperature": temperature,
                     "max_tokens": max_output_tokens,
                 },
+                timeout=14.0,
             )
             parts = data.get("message", {}).get("content", [])
             return "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
@@ -1552,6 +1585,7 @@ class FlagshipOrchestrator:
                 "temperature": temperature,
                 "max_tokens": max_output_tokens,
             },
+            timeout=14.0,
         )
         return str(data["choices"][0]["message"]["content"]).strip()
 
@@ -1559,7 +1593,7 @@ class FlagshipOrchestrator:
         spec = MODELS[key]
         if spec.protocol == "google_genai":
             return self.gclient is not None
-        if not os.getenv(spec.api_key_env, "").strip():
+        if not get_spec_api_key(spec):
             return False
         if spec.protocol == "cloudflare_ai" and not os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip():
             return False
@@ -1603,8 +1637,35 @@ class FlagshipOrchestrator:
                     log.warning("Provider %s failed (%s); failing over...", key, exc)
                     self.quota.cooldown(key, seconds=12.0)
 
+        # Universal Emergency Fallback Sweep: try ANY remaining configured AI provider before giving up!
+        skip_non_chat = {"decision_2", "decision_1", "embed_2", "embed_1", "transcribe_1", "antigravity"}
+        tried = set(keys)
+        emergency_keys = [
+            k for k in (
+                "groq_120b", "groq_qwen", "groq_fast", "xai_grok", "cerebras_ai",
+                "flash_35", "flash_31", "openrouter", "cloudflare_ai", "zai_glm",
+                "cloudflare_glm", "kilo_primary", "kilo_legacy", "opencode",
+                "openai_chatgpt", "vercel_ai", "requesty", "apinext", "arena_ai", "free_ai",
+                "cohere_chat", "huggingface",
+            )
+            if k in MODELS and k not in tried and k not in skip_non_chat
+        ]
+        for key in emergency_keys:
+            if not self._is_provider_configured(key):
+                continue
+            attempted += 1
+            try:
+                text = self._call_single_model(key, prompt, max_output_tokens, temperature)
+                if not text:
+                    raise ValueError(f"{key} returned empty reply")
+                self.quota.record(key, estimate_tokens(prompt) + estimate_tokens(text))
+                return text, f"{MODELS[key].provider}:{MODELS[key].model_id}"
+            except Exception as exc:
+                last_err = exc
+                log.warning("Emergency fallback %s failed (%s)", key, exc)
+
         if attempted == 0:
-            raise RuntimeError("No AI API key configured in Render (set GEMINI_API_KEY in Environment).")
+            raise RuntimeError("No AI API key configured in Render (set GEMINI_API_KEY, GROQ_API_KEY, or XAI_API_KEY).")
         raise RuntimeError(f"All configured providers failed. Last error: {last_err}")
 
     # ------------------------------------------------------------------
