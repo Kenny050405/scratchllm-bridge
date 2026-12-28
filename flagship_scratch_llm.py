@@ -27,8 +27,10 @@ ARCHITECTURE OVERVIEW (All 38 APIs Initialized & Routed):
   4. Segregated Vector Memory (RAG)  :
        gemini-embedding-2 (1K RPD) & gemini-embedding-001 (1K RPD) in isolated
        SQLite namespaces (their embedding spaces are incompatible).
-  5. 15-Provider LLM Failover Mesh   :
-       Google AI Studio (Gemma 4 31B / 26B, Gemini 3.5 & 3.1 Flash Lite),
+  5. 15-Provider LLM Failover Mesh + 1M-Token Context Engine:
+       Google AI Studio (Gemma 4 31B / 26B [256K native] + Gemini 3.5 / 3.1 Flash-Lite [1M native]),
+       persistent SQLite SessionContextStore (up to 1,048,576 tokens rolling history/docs),
+       tiered auto-escalation from Gemma 4 31B default -> 1M Flash-Lite lane (or FORCE_1M_CONTEXT=1),
        Groq Cloud (ultra-fast lane), Cloudflare Workers AI, OpenRouter,
        Requesty, OpenAI (ChatGPT), Cohere, HuggingFace, Z.AI, Kilo API,
        Kilo Legacy, OpenCode, Vercel AI Gateway, APINext, Arena.ai, FreeAI.
@@ -141,6 +143,20 @@ def trim_to_tokens(text: str, max_tokens: int) -> str:
     return text[: max_chars - 3].rstrip() + "..."
 
 
+def fit_prompt_to_tokens(text: str, max_tokens: int, head_ratio: float = 0.25) -> str:
+    """Fit text into `max_tokens` while preserving BOTH head instructions and newest tail/prompt."""
+    if not text or estimate_tokens(text) <= max_tokens:
+        return text
+    max_chars = max(120, int(max_tokens * 3.4))
+    if len(text) <= max_chars:
+        return text
+    marker = "\n\n[... earlier context trimmed to fit provider window ...]\n\n"
+    avail = max(80, max_chars - len(marker))
+    head_chars = max(40, int(avail * head_ratio))
+    tail_chars = max(40, avail - head_chars)
+    return text[:head_chars].rstrip() + marker + text[-tail_chars:].lstrip()
+
+
 def clean_for_scratch(text: str, max_chars: int = 900) -> str:
     cleaned = re.sub(r"```[\s\S]*?```", lambda m: m.group(0).replace("```", "").strip(), text)
     cleaned = re.sub(r"[*_`#]+", "", cleaned)
@@ -155,6 +171,28 @@ def clean_for_scratch(text: str, max_chars: int = 900) -> str:
 # ---------------------------------------------------------------------------
 MIN_RPD_FLOOR = 50
 DEFAULT_SCRATCH_PROJECT_ID = "1454556046"
+DEFAULT_MAX_CONTEXT_TOKENS = 1_048_576   # Full 1M-token context window (Gemini 3.5 / 3.1 Flash-Lite)
+DEFAULT_GEMMA_CONTEXT_BUDGET = 12_000    # Gemma 4 31B free-tier safe window (expandable up to 256K via GEMMA_CONTEXT_BUDGET)
+
+
+def get_max_context_tokens() -> int:
+    try:
+        val = int(os.getenv("MAX_CONTEXT_TOKENS", str(DEFAULT_MAX_CONTEXT_TOKENS)))
+    except ValueError:
+        val = DEFAULT_MAX_CONTEXT_TOKENS
+    return max(4_096, min(1_048_576, val))
+
+
+def get_gemma_context_budget() -> int:
+    try:
+        val = int(os.getenv("GEMMA_CONTEXT_BUDGET", str(DEFAULT_GEMMA_CONTEXT_BUDGET)))
+    except ValueError:
+        val = DEFAULT_GEMMA_CONTEXT_BUDGET
+    return max(2_048, min(250_000, val))
+
+
+def is_force_1m_context() -> bool:
+    return os.getenv("FORCE_1M_CONTEXT", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 @dataclass(frozen=True)
@@ -171,6 +209,8 @@ class ModelSpec:
     extra_headers: tuple[tuple[str, str], ...] = ()
     supports_50_rpd: bool = True
     rpd_note: str = ""
+    context_window: int = 131_072
+    max_output_tokens: int = 8_192
 
 
 def build_model_catalog() -> dict[str, ModelSpec]:
@@ -188,16 +228,56 @@ def build_model_catalog() -> dict[str, ModelSpec]:
 
     return {
         # --- Google AI Studio Free Tier (Verified >= 100 RPD from Dashboard) ---
-        "gemma_31b": ModelSpec("google", "gemma-4-31b-it", 30, 16_000, 14_400, "google_genai", api_key_env="GEMINI_API_KEY", rpd_note="14.4K RPD free"),
-        "gemma_26b": ModelSpec("google", "gemma-4-26b-a4b-it", 30, 16_000, 14_400, "google_genai", api_key_env="GEMINI_API_KEY", rpd_note="14.4K RPD free"),
-        "decision_2": ModelSpec("google", "gemini-decision-2", 200, 50_000, 10_000, "google_genai", api_key_env="GEMINI_API_KEY", rpd_note="10K RPD free"),
-        "decision_1": ModelSpec("google", "gemini-decision-1", 200, 50_000, 10_000, "google_genai", api_key_env="GEMINI_API_KEY", rpd_note="10K RPD free"),
-        "embed_2": ModelSpec("google", "gemini-embedding-2", 100, 30_000, 1_000, "google_genai", api_key_env="GEMINI_API_KEY", rpd_note="1K RPD free"),
-        "embed_1": ModelSpec("google", "gemini-embedding-001", 100, 30_000, 1_000, "google_genai", api_key_env="GEMINI_API_KEY", rpd_note="1K RPD free"),
-        "flash_35": ModelSpec("google", "gemini-3.5-flash-lite", 15, 250_000, 500, "google_genai", api_key_env="GEMINI_API_KEY", rpd_note="500 RPD free"),
-        "flash_31": ModelSpec("google", "gemini-3.1-flash-lite", 15, 250_000, 500, "google_genai", api_key_env="GEMINI_API_KEY", rpd_note="500 RPD free"),
-        "antigravity": ModelSpec("google", "antigravity-preview-09-2026", 60, 100_000, 100, "google_genai", api_key_env="GEMINI_API_KEY", rpd_note="100 RPD free (long-horizon only)"),
-        "transcribe_1": ModelSpec("google", "gemini-transcribe-1", 30, 100_000, 300, "google_genai", api_key_env="GEMINI_API_KEY", rpd_note="300 RPD free"),
+        "gemma_31b": ModelSpec(
+            "google", "gemma-4-31b-it", 30, 16_000, 14_400, "google_genai",
+            api_key_env="GEMINI_API_KEY", rpd_note="14.4K RPD free · 256K native context",
+            context_window=262_144, max_output_tokens=16_384,
+        ),
+        "gemma_26b": ModelSpec(
+            "google", "gemma-4-26b-a4b-it", 30, 16_000, 14_400, "google_genai",
+            api_key_env="GEMINI_API_KEY", rpd_note="14.4K RPD free · 256K native context",
+            context_window=262_144, max_output_tokens=16_384,
+        ),
+        "decision_2": ModelSpec(
+            "google", "gemini-decision-2", 200, 50_000, 10_000, "google_genai",
+            api_key_env="GEMINI_API_KEY", rpd_note="10K RPD free",
+            context_window=131_072, max_output_tokens=0,
+        ),
+        "decision_1": ModelSpec(
+            "google", "gemini-decision-1", 200, 50_000, 10_000, "google_genai",
+            api_key_env="GEMINI_API_KEY", rpd_note="10K RPD free",
+            context_window=131_072, max_output_tokens=0,
+        ),
+        "embed_2": ModelSpec(
+            "google", "gemini-embedding-2", 100, 30_000, 1_000, "google_genai",
+            api_key_env="GEMINI_API_KEY", rpd_note="1K RPD free",
+            context_window=8_192, max_output_tokens=0,
+        ),
+        "embed_1": ModelSpec(
+            "google", "gemini-embedding-001", 100, 30_000, 1_000, "google_genai",
+            api_key_env="GEMINI_API_KEY", rpd_note="1K RPD free",
+            context_window=8_192, max_output_tokens=0,
+        ),
+        "flash_35": ModelSpec(
+            "google", "gemini-3.5-flash-lite", 15, 250_000, 500, "google_genai",
+            api_key_env="GEMINI_API_KEY", rpd_note="500 RPD free · 1M native context window",
+            context_window=1_048_576, max_output_tokens=65_536,
+        ),
+        "flash_31": ModelSpec(
+            "google", "gemini-3.1-flash-lite", 15, 250_000, 500, "google_genai",
+            api_key_env="GEMINI_API_KEY", rpd_note="500 RPD free · 1M native context window",
+            context_window=1_048_576, max_output_tokens=65_536,
+        ),
+        "antigravity": ModelSpec(
+            "google", "antigravity-preview-09-2026", 60, 100_000, 100, "google_genai",
+            api_key_env="GEMINI_API_KEY", rpd_note="100 RPD free (long-horizon 1M agent)",
+            context_window=1_048_576, max_output_tokens=65_536,
+        ),
+        "transcribe_1": ModelSpec(
+            "google", "gemini-transcribe-1", 30, 100_000, 300, "google_genai",
+            api_key_env="GEMINI_API_KEY", rpd_note="300 RPD free",
+            context_window=1_048_576, max_output_tokens=8_192,
+        ),
         # --- Groq Cloud (Live Dec 2026 Free Models: 100 RPD EACH = 300 RPD total) ---
         "groq_fast": ModelSpec(
             "groq", "openai/gpt-oss-20b", 10, 8_000, 100,
@@ -258,7 +338,8 @@ def build_model_catalog() -> dict[str, ModelSpec]:
             default_base_url="https://openrouter.ai/api/v1",
             api_key_env="OPENROUTER_API_KEY",
             extra_headers=(("HTTP-Referer", "https://scratch.mit.edu/projects/1454556046/"), ("X-Title", "FlagshipScratchLLM")),
-            rpd_note=f"{openrouter_rpd} RPD free (50 unfunded / 1,000 funded)",
+            rpd_note=f"{openrouter_rpd} RPD free (50 unfunded / 1,000 funded) · 256K context",
+            context_window=262_144, max_output_tokens=16_384,
         ),
         # --- Z.AI (Official $0 Free Model: glm-4.7-flash) ---
         "zai_glm": ModelSpec(
@@ -301,7 +382,8 @@ def build_model_catalog() -> dict[str, ModelSpec]:
             base_url_env="REQUESTY_BASE_URL",
             default_base_url="https://router.requesty.ai/v1",
             api_key_env="REQUESTY_API_KEY",
-            rpd_note="Multi-provider router (tail backup)",
+            rpd_note="Multi-provider router (tail backup · 256K context)",
+            context_window=262_144, max_output_tokens=16_384,
         ),
         "apinext": ModelSpec(
             "apinext", "auto", 20, 40_000, 100,
@@ -336,12 +418,13 @@ def build_model_catalog() -> dict[str, ModelSpec]:
             rpd_note="5K+ RPD when funded; auto-skips if $0 balance",
         ),
         "vercel_ai": ModelSpec(
-            "vercel", "google/gemini-3.5-flash-lite", 30, 60_000, 500,
+            "vercel", "google/gemini-3.5-flash-lite", 30, 250_000, 500,
             protocol="openai_compat",
             base_url_env="VERCEL_AI_BASE_URL",
             default_base_url="https://ai-gateway.vercel.sh/v1",
             api_key_env="VERCEL_API_KEY",
-            rpd_note="BYOK/credits gateway (tail backup)",
+            rpd_note="BYOK/credits gateway (1M native context)",
+            context_window=1_048_576, max_output_tokens=65_536,
         ),
         # --- QUARANTINED (<50 RPD on Free Tier — Initialized, Excluded from Default Routing) ---
         "cohere_chat": ModelSpec(
@@ -429,6 +512,14 @@ ROUTING_CHAINS: dict[str, list[str]] = {
         "zai_glm", "openai_chatgpt", "cloudflare_ai", "cloudflare_glm", "vercel_ai", "openrouter",
         "kilo_primary", "kilo_legacy", "opencode", "requesty", "apinext", "arena_ai", "free_ai",
         "gemma_31b", "gemma_26b",
+    ],
+    # Native 1,048,576-Token (1M) Context Lane: Gemini 3.5 / 3.1 Flash-Lite -> 256K Gemma 4 -> Full Mesh!
+    "long_context_1m": [
+        "flash_35", "flash_31", "vercel_ai",
+        "openrouter", "gemma_31b", "gemma_26b",
+        "xai_grok", "groq_120b", "cerebras_ai", "groq_qwen", "groq_fast",
+        "openai_chatgpt", "zai_glm", "cloudflare_ai", "cloudflare_glm",
+        "kilo_primary", "kilo_legacy", "opencode", "requesty", "apinext", "arena_ai", "free_ai",
     ],
     "subagent": [
         "gemma_26b", "gemma_31b", "groq_qwen", "groq_fast", "cerebras_ai", "xai_grok", "cloudflare_ai", "openrouter",
@@ -643,6 +734,20 @@ class QuotaManager:
             return spec.rpd > 0
         return spec.supports_50_rpd and spec.rpd >= self.min_rpd
 
+    @staticmethod
+    def _effective_tpm(key: str, spec: ModelSpec) -> int:
+        if key in ("flash_35", "flash_31"):
+            raw = os.getenv("FLASH_TPM", "").strip()
+            if raw.isdigit():
+                return max(10_000, int(raw))
+        elif key in ("gemma_31b", "gemma_26b"):
+            raw = os.getenv("GEMMA_TPM", "").strip()
+            if raw.isdigit():
+                return max(4_000, int(raw))
+        if os.getenv("PAID_TIER", "0").strip().lower() in ("1", "true", "yes") and spec.context_window >= 262_144:
+            return max(spec.tpm, spec.context_window)
+        return spec.tpm
+
     def can_use(self, key: str, est_tokens: int = 200) -> tuple[bool, str]:
         spec = MODELS[key]
         if not self.meets_rpd_floor(key):
@@ -662,8 +767,17 @@ class QuotaManager:
                 return False, f"RPD ({used_rpd}/{spec.rpd})"
             if used_rpm >= max(1, int(spec.rpm * self.safety_ratio)):
                 return False, f"RPM ({used_rpm}/{spec.rpm})"
-            if used_tpm + est_tokens > max(500, int(spec.tpm * self.safety_ratio)):
-                return False, f"TPM ({used_tpm + est_tokens}/{spec.tpm})"
+            eff_tpm = self._effective_tpm(key, spec)
+            tpm_limit = max(500, int(eff_tpm * self.safety_ratio))
+            # Allow a single idle-window request up to native 1M context window on 1M-class models
+            # (if a free-tier API enforces a lower TPM ceiling, HTTP 429 cooldown + failover handles it cleanly).
+            allow_1m_single = (
+                spec.context_window >= 1_000_000
+                and used_tpm == 0
+                and est_tokens <= spec.context_window
+            )
+            if not allow_1m_single and (used_tpm + est_tokens > tpm_limit):
+                return False, f"TPM ({used_tpm + est_tokens}/{eff_tpm})"
             return True, "ok"
 
     def record(self, key: str, tokens_used: int) -> None:
@@ -699,8 +813,10 @@ class QuotaManager:
                     "model_id": spec.model_id,
                     "configured": self.is_configured(key),
                     "meets_50_rpd": self.meets_rpd_floor(key),
+                    "context_window": spec.context_window,
+                    "max_output_tokens": spec.max_output_tokens,
                     "rpm": f"{len(self._rpm[key])}/{spec.rpm}",
-                    "tpm": f"{sum(t for _, t in self._tpm[key])}/{spec.tpm}",
+                    "tpm": f"{sum(t for _, t in self._tpm[key])}/{self._effective_tpm(key, spec)}",
                     "rpd": f"{self.daily_count(key)}/{spec.rpd}",
                     "note": spec.rpd_note,
                 }
@@ -758,6 +874,129 @@ class VectorMemoryStore:
                 scored.append((sim, q, a))
         scored.sort(key=lambda x: x[0], reverse=True)
         return scored[:top_k]
+
+
+# ---------------------------------------------------------------------------
+# Persistent 1M-Token Session Conversation & Document Context Store (SQLite)
+# ---------------------------------------------------------------------------
+class SessionContextStore:
+    """
+    Maintains chronological multi-turn Q&A history and attached documents per `user_id`
+    (e.g. `scratch_<SID>` or `owner_cli`) up to a 1,048,576-token (1M) sliding window.
+    """
+
+    def __init__(self, db_path: str, max_stored_tokens: int = 1_150_000) -> None:
+        self.db_path = db_path
+        self.max_stored_tokens = max_stored_tokens
+        self._lock = threading.Lock()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS session_turns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'turn',
+                    prompt TEXT NOT NULL,
+                    reply TEXT NOT NULL,
+                    est_tokens INTEGER NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_session_uid_id ON session_turns(user_id, id)")
+
+    def _prune_if_needed(self, conn: sqlite3.Connection, user_id: str) -> None:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(est_tokens), 0) FROM session_turns WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        total = int(row[0]) if row else 0
+        if total <= self.max_stored_tokens:
+            return
+        rows = conn.execute(
+            "SELECT id, est_tokens FROM session_turns WHERE user_id = ? ORDER BY id ASC",
+            (user_id,),
+        ).fetchall()
+        to_delete: list[int] = []
+        target = int(self.max_stored_tokens * 0.92)
+        for rid, tok in rows:
+            if total <= target:
+                break
+            to_delete.append(int(rid))
+            total -= int(tok)
+        if to_delete:
+            conn.executemany("DELETE FROM session_turns WHERE id = ?", [(rid,) for rid in to_delete])
+
+    def append_turn(self, user_id: str, prompt: str, reply: str) -> int:
+        tok = estimate_tokens(prompt) + estimate_tokens(reply) + 12
+        with self._lock:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute(
+                    "INSERT INTO session_turns (user_id, kind, prompt, reply, est_tokens, created_at) VALUES (?, 'turn', ?, ?, ?, ?)",
+                    (user_id, prompt, reply, tok, time.time()),
+                )
+                self._prune_if_needed(conn, user_id)
+        return tok
+
+    def add_document(self, user_id: str, title: str, content: str) -> int:
+        tok = estimate_tokens(title) + estimate_tokens(content) + 16
+        with self._lock:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute(
+                    "INSERT INTO session_turns (user_id, kind, prompt, reply, est_tokens, created_at) VALUES (?, 'doc', ?, ?, ?, ?)",
+                    (user_id, title, content, tok, time.time()),
+                )
+                self._prune_if_needed(conn, user_id)
+        return tok
+
+    def session_stats(self, user_id: str) -> dict[str, int]:
+        with self._lock:
+            with sqlite3.connect(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(est_tokens), 0) FROM session_turns WHERE user_id = ?",
+                    (user_id,),
+                ).fetchone()
+        return {"turns": int(row[0]) if row else 0, "tokens": int(row[1]) if row else 0}
+
+    def clear_session(self, user_id: str) -> int:
+        with self._lock:
+            with sqlite3.connect(self.db_path) as conn:
+                cur = conn.execute("DELETE FROM session_turns WHERE user_id = ?", (user_id,))
+                return int(cur.rowcount)
+
+    def get_context_block(self, user_id: str, max_tokens: int) -> tuple[str, int, int]:
+        if max_tokens <= 120:
+            return "", 0, 0
+        with self._lock:
+            with sqlite3.connect(self.db_path) as conn:
+                rows = conn.execute(
+                    "SELECT kind, prompt, reply, est_tokens FROM session_turns WHERE user_id = ? ORDER BY id DESC",
+                    (user_id,),
+                ).fetchall()
+        if not rows:
+            return "", 0, 0
+
+        selected: list[str] = []
+        used = 0
+        for kind, q, a, tok in rows:
+            entry = (
+                f"[ATTACHED CONTEXT: {q}]\n{a}"
+                if kind == "doc"
+                else f"User: {q}\nAssistant: {a}"
+            )
+            entry_tok = max(1, int(tok))
+            if used + entry_tok <= max_tokens:
+                selected.append(entry)
+                used += entry_tok
+            else:
+                remaining = max_tokens - used
+                if remaining >= 400 and (kind == "doc" or not selected):
+                    clipped = fit_prompt_to_tokens(entry, remaining)
+                    selected.append(clipped)
+                    used += estimate_tokens(clipped)
+                break
+        selected.reverse()
+        return "\n\n".join(selected), len(selected), used
 
 
 # ---------------------------------------------------------------------------
@@ -1228,9 +1467,9 @@ class LocalPCSandbox:
         items = sorted(x.name + ("/" if x.is_dir() else "") for x in p.iterdir())
         return "\n".join(items[:60]) or "(empty directory)"
 
-    def read_file(self, rel_path: str) -> str:
+    def read_file(self, rel_path: str, max_tokens: int = 16_000) -> str:
         p = self._safe_path(rel_path)
-        return trim_to_tokens(p.read_text(encoding="utf-8", errors="replace"), 500)
+        return fit_prompt_to_tokens(p.read_text(encoding="utf-8", errors="replace"), max_tokens)
 
     def write_file(self, rel_path: str, content: str) -> str:
         p = self._safe_path(rel_path)
@@ -1433,6 +1672,9 @@ class OrchestratorResult:
     verified_for_memory: bool
     latency_ms: int
     helpers_used: list[str] = field(default_factory=list)
+    context_tokens_used: int = 0
+    context_window_limit: int = 262_144
+    history_turns_included: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -1453,6 +1695,7 @@ class FlagshipOrchestrator:
         self._http = http_fn
         self.quota = QuotaManager(db_path)
         self.memory = VectorMemoryStore(db_path)
+        self.session_ctx = SessionContextStore(db_path)
         self.search_engine = MultiSearchEngine(http_fn=http_fn)
         self.toolkit = SpecialistToolkit(http_fn=http_fn)
         self.pc_sandbox = LocalPCSandbox(
@@ -1490,13 +1733,15 @@ class FlagshipOrchestrator:
     # ------------------------------------------------------------------
     def _call_single_model(self, key: str, prompt: str, max_output_tokens: int, temperature: float) -> str:
         spec = MODELS[key]
+        eff_max_out = min(max_output_tokens, spec.max_output_tokens) if spec.max_output_tokens > 0 else max_output_tokens
+        req_timeout = 45.0 if estimate_tokens(prompt) > 16_000 else 14.0
         if spec.protocol == "google_genai":
             if self.gclient is None:
                 raise RuntimeError("Google GenAI client unavailable (set GEMINI_API_KEY)")
             is_gemma4 = "gemma-4" in spec.model_id.lower()
             cfg: dict[str, Any] = {
                 "temperature": temperature,
-                "max_output_tokens": max(max_output_tokens, 1024) if is_gemma4 else max_output_tokens,
+                "max_output_tokens": max(eff_max_out, 1024) if is_gemma4 else eff_max_out,
             }
             if is_gemma4:
                 cfg["thinking_config"] = {"thinking_level": "MINIMAL"}
@@ -1548,9 +1793,9 @@ class FlagshipOrchestrator:
                     "model": spec.model_id,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": temperature,
-                    "max_tokens": max_output_tokens,
+                    "max_tokens": eff_max_out,
                 },
-                timeout=14.0,
+                timeout=req_timeout,
             )
             return str(data["choices"][0]["message"]["content"]).strip()
 
@@ -1563,9 +1808,9 @@ class FlagshipOrchestrator:
                     "model": spec.model_id,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": temperature,
-                    "max_tokens": max_output_tokens,
+                    "max_tokens": eff_max_out,
                 },
-                timeout=14.0,
+                timeout=req_timeout,
             )
             parts = data.get("message", {}).get("content", [])
             return "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
@@ -1583,9 +1828,9 @@ class FlagshipOrchestrator:
                 "model": spec.model_id,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": temperature,
-                "max_tokens": max_output_tokens,
+                "max_tokens": eff_max_out,
             },
-            timeout=14.0,
+            timeout=req_timeout,
         )
         return str(data["choices"][0]["message"]["content"]).strip()
 
@@ -1607,24 +1852,35 @@ class FlagshipOrchestrator:
         temperature: float = 0.4,
     ) -> tuple[str, str]:
         keys = ROUTING_CHAINS[chain_name_or_keys] if isinstance(chain_name_or_keys, str) else chain_name_or_keys
-        est_tok = estimate_tokens(prompt) + max_output_tokens
+        raw_prompt_tok = estimate_tokens(prompt)
         last_err: Optional[Exception] = None
         attempted = 0
 
         for key in keys:
             if not self._is_provider_configured(key):
                 continue
-            ok, reason = self.quota.can_use(key, est_tok)
+            spec = MODELS[key]
+            # Fit prompt cleanly to this provider's native context window & safe TPM ceiling (keeps head + newest tail!)
+            win_cap = max(1_024, spec.context_window - max_output_tokens - 512)
+            if spec.context_window >= 1_000_000:
+                max_in_tok = win_cap
+            else:
+                eff_tpm = self.quota._effective_tpm(key, spec)
+                tpm_cap = max(1_024, int(eff_tpm * self.quota.safety_ratio) - max_output_tokens - 256)
+                max_in_tok = min(win_cap, tpm_cap)
+            call_prompt = fit_prompt_to_tokens(prompt, max_in_tok) if raw_prompt_tok > max_in_tok else prompt
+            call_est_tok = estimate_tokens(call_prompt) + max_output_tokens
+            ok, reason = self.quota.can_use(key, call_est_tok)
             if not ok:
                 log.debug("Skip %s: %s", key, reason)
                 continue
             attempted += 1
             try:
-                text = self._call_single_model(key, prompt, max_output_tokens, temperature)
+                text = self._call_single_model(key, call_prompt, max_output_tokens, temperature)
                 if not text:
                     raise ValueError(f"{key} returned empty reply")
-                self.quota.record(key, estimate_tokens(prompt) + estimate_tokens(text))
-                return text, f"{MODELS[key].provider}:{MODELS[key].model_id}"
+                self.quota.record(key, estimate_tokens(call_prompt) + estimate_tokens(text))
+                return text, f"{spec.provider}:{spec.model_id}"
             except Exception as exc:
                 last_err = exc
                 msg = str(exc).lower()
@@ -1642,8 +1898,8 @@ class FlagshipOrchestrator:
         tried = set(keys)
         emergency_keys = [
             k for k in (
-                "groq_120b", "groq_qwen", "groq_fast", "xai_grok", "cerebras_ai",
-                "flash_35", "flash_31", "openrouter", "cloudflare_ai", "zai_glm",
+                "flash_35", "flash_31", "groq_120b", "groq_qwen", "groq_fast", "xai_grok", "cerebras_ai",
+                "openrouter", "cloudflare_ai", "zai_glm",
                 "cloudflare_glm", "kilo_primary", "kilo_legacy", "opencode",
                 "openai_chatgpt", "vercel_ai", "requesty", "apinext", "arena_ai", "free_ai",
                 "cohere_chat", "huggingface",
@@ -1653,13 +1909,23 @@ class FlagshipOrchestrator:
         for key in emergency_keys:
             if not self._is_provider_configured(key):
                 continue
+            spec = MODELS[key]
+            # Fit prompt cleanly to this provider's native context window & safe TPM ceiling (keeps head + newest tail!)
+            win_cap = max(1_024, spec.context_window - max_output_tokens - 512)
+            if spec.context_window >= 1_000_000:
+                max_in_tok = win_cap
+            else:
+                eff_tpm = self.quota._effective_tpm(key, spec)
+                tpm_cap = max(1_024, int(eff_tpm * self.quota.safety_ratio) - max_output_tokens - 256)
+                max_in_tok = min(win_cap, tpm_cap)
+            call_prompt = fit_prompt_to_tokens(prompt, max_in_tok) if raw_prompt_tok > max_in_tok else prompt
             attempted += 1
             try:
-                text = self._call_single_model(key, prompt, max_output_tokens, temperature)
+                text = self._call_single_model(key, call_prompt, max_output_tokens, temperature)
                 if not text:
                     raise ValueError(f"{key} returned empty reply")
-                self.quota.record(key, estimate_tokens(prompt) + estimate_tokens(text))
-                return text, f"{MODELS[key].provider}:{MODELS[key].model_id}"
+                self.quota.record(key, estimate_tokens(call_prompt) + estimate_tokens(text))
+                return text, f"{spec.provider}:{spec.model_id}"
             except Exception as exc:
                 last_err = exc
                 log.warning("Emergency fallback %s failed (%s)", key, exc)
@@ -1728,8 +1994,9 @@ class FlagshipOrchestrator:
         }
 
     def route_prompt(self, user_prompt: str) -> RouteDecision:
-        est_tok = estimate_tokens(user_prompt) + 520
-        heur = self._heuristic_signals(user_prompt)
+        route_sample = fit_prompt_to_tokens(user_prompt, 2_000)
+        est_tok = estimate_tokens(route_sample) + 520
+        heur = self._heuristic_signals(route_sample)
 
         if self.gclient is not None:
             for key in ("decision_2", "decision_1"):
@@ -1739,7 +2006,7 @@ class FlagshipOrchestrator:
                 try:
                     res = self.gclient.decisions.create(
                         model=MODELS[key].model_id,
-                        input=user_prompt,
+                        input=route_sample,
                         questions=ROUTER_QUESTIONS,
                     )
                     self.quota.record(key, est_tok)
@@ -1842,7 +2109,8 @@ class FlagshipOrchestrator:
     def _embed(self, text: str, is_query: bool) -> Optional[tuple[str, list[float]]]:
         if self.gclient is None:
             return None
-        est = estimate_tokens(text) + 16
+        sample = fit_prompt_to_tokens(text, 550)
+        est = estimate_tokens(sample) + 16
         for key in ("embed_2", "embed_1"):
             ok, _ = self.quota.can_use(key, est)
             if not ok:
@@ -1851,12 +2119,12 @@ class FlagshipOrchestrator:
             try:
                 if spec.model_id == "gemini-embedding-2":
                     prefix = "task: search result | query: " if is_query else "title: verified memory | text: "
-                    res = self.gclient.models.embed_content(model=spec.model_id, contents=prefix + trim_to_tokens(text, 550))
+                    res = self.gclient.models.embed_content(model=spec.model_id, contents=prefix + sample)
                 else:
                     task = "RETRIEVAL_QUERY" if is_query else "RETRIEVAL_DOCUMENT"
                     res = self.gclient.models.embed_content(
                         model=spec.model_id,
-                        contents=trim_to_tokens(text, 550),
+                        contents=sample,
                         config={"task_type": task},
                     )
                 self.quota.record(key, est)
@@ -1871,11 +2139,11 @@ class FlagshipOrchestrator:
         if not emb:
             return []
         model_id, vec = emb
-        hits = self.memory.search(user_id, model_id, vec, top_k=3)
-        return [f"- Past Q: {trim_to_tokens(q, 40)} | A: {trim_to_tokens(a, 70)}" for _, q, a in hits]
+        hits = self.memory.search(user_id, model_id, vec, top_k=6)
+        return [f"- Past Q: {trim_to_tokens(q, 120)} | A: {trim_to_tokens(a, 240)}" for _, q, a in hits]
 
     def save_memory(self, user_id: str, prompt: str, answer: str) -> bool:
-        emb = self._embed(f"Q: {trim_to_tokens(prompt, 70)}\nA: {trim_to_tokens(answer, 120)}", is_query=False)
+        emb = self._embed(f"Q: {trim_to_tokens(prompt, 140)}\nA: {trim_to_tokens(answer, 220)}", is_query=False)
         if not emb:
             return False
         self.memory.add(user_id, emb[0], prompt, answer, emb[1])
@@ -2112,22 +2380,22 @@ class FlagshipOrchestrator:
         brief, used = self.generate_chain(chain, trim_to_tokens(body, 900), max_output_tokens=240, temperature=0.2)
         return brief.strip(), used
 
-    def _distill_evidence(self, prompt: str, raw_evidence: str) -> str:
-        """Compress bulky multi-API / web evidence using a fast helper so Gemma 4 stays crisp inside 16K TPM."""
-        if estimate_tokens(raw_evidence) <= 680:
+    def _distill_evidence(self, prompt: str, raw_evidence: str, target_tokens: int = 3_200) -> str:
+        """Compress ultra-bulky evidence only when it exceeds the active context lane's comfortable threshold."""
+        if estimate_tokens(raw_evidence) <= target_tokens:
             return raw_evidence
         try:
             distill_prompt = (
                 "Extract ONLY the verified facts, numbers, dates, and URLs from the evidence below that directly "
-                "answer the user prompt. Output compact bullet points under 260 words. Never invent data.\n\n"
-                f"USER PROMPT: {prompt}\n\nRAW EVIDENCE:\n{trim_to_tokens(raw_evidence, 2200)}"
+                "answer the user prompt. Output compact bullet points. Never invent data.\n\n"
+                f"USER PROMPT: {fit_prompt_to_tokens(prompt, 600)}\n\nRAW EVIDENCE:\n{fit_prompt_to_tokens(raw_evidence, 8_000)}"
             )
-            condensed, _ = self.generate_chain("helper_distill", distill_prompt, max_output_tokens=300, temperature=0.1)
+            condensed, _ = self.generate_chain("helper_distill", distill_prompt, max_output_tokens=600, temperature=0.1)
             if condensed and len(condensed.strip()) >= 30:
                 return "DISTILLED LIVE EVIDENCE:\n" + condensed.strip()
         except Exception as exc:
             log.debug("Evidence distill skipped (%s)", exc)
-        return trim_to_tokens(raw_evidence, 680)
+        return fit_prompt_to_tokens(raw_evidence, target_tokens)
 
     def _run_critic_note(self, prompt: str, draft: str, evidence: str, reason: str) -> str:
         """Ask a peer reasoning/code critic API to pinpoint the exact fix so Gemma 4 31B can rewrite cleanly."""
@@ -2316,46 +2584,97 @@ class FlagshipOrchestrator:
                     except Exception as exc:
                         log.warning("Fallback web search error: %s", exc)
 
-        # Assemble & optionally distill live evidence so Gemma 4 31B gets pure high-signal facts!
+        # Tiered 1M-Token Context Sizing:
+        #   - Normal short/medium turns keep Gemma 4 31B #1 default (up to GEMMA_CONTEXT_BUDGET, default 12K tokens; up to 256K native).
+        #   - When prompt + rolling conversation/doc history + evidence exceeds Gemma's active budget (or FORCE_1M_CONTEXT=1),
+        #     automatically escalate to the native 1,048,576-token (1M) lane (`gemini-3.5-flash-lite` -> `gemini-3.1-flash-lite`)!
+        max_ctx_tokens = get_max_context_tokens()
+        gemma_budget = get_gemma_context_budget()
+        force_1m = is_force_1m_context()
+        sess_stats = self.session_ctx.session_stats(user_id)
+
+        raw_specialist_json = json.dumps(specialist_data, ensure_ascii=False) if (specialist_data and specialist_used) else ""
+        raw_snippets_text = "\n".join(f"- {s['title']}: {s['snippet']}" for s in snippets) if snippets else ""
+        projected_tokens = (
+            estimate_tokens(prompt)
+            + sess_stats["tokens"]
+            + estimate_tokens(raw_specialist_json)
+            + estimate_tokens(raw_snippets_text)
+            + estimate_tokens(copilot_brief)
+            + sum(estimate_tokens(m) for m in memories[:6])
+            + 500
+        )
+        use_1m_lane = force_1m or (projected_tokens > gemma_budget)
+
+        # Assemble live evidence with generous lane-aware caps (no destructive truncation on 1M lane!)
         evidence_parts: list[str] = []
         if math_solution:
             evidence_parts.append("VERIFIED EXACT MATH (100% deterministic):\n" + math_solution)
-        if specialist_data and specialist_used:
+        if raw_specialist_json and specialist_used:
+            spec_cap = 64_000 if use_1m_lane else 1_500
             evidence_parts.append(
                 f"LIVE {specialist_used.upper()} API DATA:\n"
-                + trim_to_tokens(json.dumps(specialist_data, ensure_ascii=False), 360)
+                + fit_prompt_to_tokens(raw_specialist_json, spec_cap)
             )
-        if snippets:
+        if raw_snippets_text:
+            snip_cap = 32_000 if use_1m_lane else 2_000
             evidence_parts.append(
                 "LIVE WEB SNIPPETS:\n"
-                + trim_to_tokens("\n".join(f"- {s['title']}: {s['snippet']}" for s in snippets), 460)
+                + fit_prompt_to_tokens(raw_snippets_text, snip_cap)
             )
         evidence_str = "\n\n".join(evidence_parts)
-        if evidence_str and estimate_tokens(evidence_str) > 680:
+        distill_threshold = 120_000 if use_1m_lane else 3_200
+        if evidence_str and estimate_tokens(evidence_str) > distill_threshold:
             if max_latency_s is None or (time.perf_counter() - t0) < max_latency_s * 0.50:
-                evidence_str = self._distill_evidence(prompt, evidence_str)
+                evidence_str = self._distill_evidence(prompt, evidence_str, target_tokens=distill_threshold)
                 helpers_used.append("distill")
 
-        def build_packet(max_tok: int, note: str = "") -> str:
+        # Pull chronological rolling multi-turn conversation & loaded document history from SQLite!
+        max_out_1m = (
+            800 if max_latency_s is not None
+            else (4_096 if route.tier in ("code", "hard") else 2_048)
+        )
+        active_lane_input_cap = (
+            max(4_096, min(max_ctx_tokens, 1_048_576) - max_out_1m - 1_024)
+            if use_1m_lane
+            else max(2_048, gemma_budget - 600)
+        )
+        overhead_tok = (
+            estimate_tokens(prompt)
+            + estimate_tokens(evidence_str)
+            + estimate_tokens(copilot_brief)
+            + 600
+        )
+        history_budget = max(0, active_lane_input_cap - overhead_tok)
+        history_text, history_turns, _ = self.session_ctx.get_context_block(user_id, history_budget)
+
+        def build_packet(max_tok: int, note: str = "", lane_label: str = "Gemma 4 31B") -> str:
+            concise_hint = "(under 650 chars unless writing code)" if max_latency_s is not None else "(clear, thorough, and well-structured)"
             blocks = [
-                "You are Flagship ScratchLLM powered by Gemma 4 31B — sharp, accurate, friendly, and concise "
-                "(under 650 chars unless writing code). "
-                "Use VERIFIED EXACT MATH, LIVE API DATA, and LIVE WEB SNIPPETS as ground truth; never fabricate facts."
+                f"You are Flagship ScratchLLM powered by {lane_label} — sharp, accurate, friendly, and concise "
+                f"{concise_hint}. "
+                "Use CONVERSATION & DOCUMENT HISTORY, VERIFIED EXACT MATH, LIVE API DATA, and LIVE WEB SNIPPETS "
+                "as ground truth; never fabricate facts."
             ]
             if copilot_brief:
                 blocks.append(
                     "SPECIALIST CO-PILOT BRIEF (gathered in parallel to assist you — cross-check critically, "
                     "keep what is right, fix any error, and write one clean final answer):\n"
-                    + trim_to_tokens(copilot_brief, 280)
+                    + trim_to_tokens(copilot_brief, 1_200 if use_1m_lane else 450)
                 )
             if note:
                 blocks.append("REVISION NOTE: " + note)
             if memories:
-                blocks.append("VERIFIED MEMORY:\n" + trim_to_tokens("\n".join(memories[:3]), 240))
+                blocks.append(
+                    "VERIFIED LONG-TERM MEMORY:\n"
+                    + trim_to_tokens("\n".join(memories[:6]), 8_000 if use_1m_lane else 1_200)
+                )
+            if history_text:
+                blocks.append("CONVERSATION & DOCUMENT HISTORY (chronological):\n" + history_text)
             if evidence_str:
                 blocks.append(evidence_str)
             blocks.append("USER PROMPT:\n" + prompt)
-            return trim_to_tokens("\n\n".join(blocks), max_tok)
+            return fit_prompt_to_tokens("\n\n".join(blocks), max_tok, head_ratio=0.18)
 
         retried = False
         escalated = False
@@ -2364,41 +2683,85 @@ class FlagshipOrchestrator:
         verified = False
         reply = ""
         final_model = ""
+        context_tokens_used = 0
+        context_window_limit = MODELS["flash_35"].context_window if use_1m_lane else MODELS["gemma_31b"].context_window
 
         # 3A. OWNER-ONLY LOCAL COMMANDER + 26B SUB-AGENTS
         if route.tier == "local_agent" and self.allow_local_pc:
             reply, final_model, subagents_spawned = self._run_local_commander(prompt, on_status=on_status)
+            context_tokens_used = estimate_tokens(prompt)
             audit = self.audit_draft(prompt, reply, evidence_str)
             verified = audit.action == "pass"
 
-        # 3B. ANTIGRAVITY LONG-HORIZON AGENT -> GEMMA 4 31B SYNTHESIS
+        # 3B. ANTIGRAVITY LONG-HORIZON AGENT -> GEMMA 4 31B / 1M SYNTHESIS
         elif route.tier == "long_horizon":
             try:
                 raw_ag = self._run_antigravity(prompt, on_status=on_status)
-                comp_prompt = trim_to_tokens(
-                    f"Original task: {prompt}\n\nAntigravity research output:\n{trim_to_tokens(raw_ag, 1000)}\n\n"
+                comp_cap = min(max_ctx_tokens - 2_048, 200_000) if use_1m_lane else min(gemma_budget, 12_000)
+                comp_prompt = fit_prompt_to_tokens(
+                    f"Original task: {prompt}\n\nAntigravity research output:\n{fit_prompt_to_tokens(raw_ag, comp_cap - 1_000)}\n\n"
                     "Synthesize the clearest, sharpest answer for the user.",
-                    1_450,
+                    comp_cap,
                 )
-                reply, _ = self.generate_chain("gemma_primary", comp_prompt, max_output_tokens=460, temperature=0.25)
+                context_tokens_used = estimate_tokens(comp_prompt)
+                synth_chain = "long_context_1m" if use_1m_lane else "gemma_primary"
+                reply, _ = self.generate_chain(synth_chain, comp_prompt, max_output_tokens=620, temperature=0.25)
                 final_model = "google:antigravity-preview-09-2026->gemma-4-31b-it"
                 helpers_used.append("antigravity")
                 verified = True
             except Exception as exc:
-                log.warning("Antigravity failed (%s); falling back to Gemma 4 31B + Helper Swarm.", exc)
+                log.warning("Antigravity failed (%s); falling back to active synthesis lane.", exc)
                 route.tier = "hard"
 
-        # 3C. FLAGSHIP GEMMA 4 31B SYNTHESIS (DEFAULT FOR ALL CHAT / AUTO / CODE / HARD LANES!)
+        # 3C. TIERED SYNTHESIS: GEMMA 4 31B DEFAULT (UP TO 12K/256K) + AUTO 1M-TOKEN FLASH-LITE LANE!
         if not reply:
-            # Only bypass Gemma 4 31B if prompt alone exceeds Gemma's safe TPM context (>2400 tokens)
-            if estimate_tokens(prompt) > 2400:
-                reply, final_model = self.generate_chain("heavy_fallback", build_packet(7_000), max_output_tokens=700, temperature=0.25)
-                verified = True
+            temp = 0.25 if (route.tier in ("code", "hard") or math_solution or copilot_brief) else 0.4
+
+            if use_1m_lane:
+                if on_status:
+                    on_status("1M Context Lane (Gemini Flash-Lite)...")
+                packet_1m = build_packet(active_lane_input_cap, lane_label="Gemini Flash-Lite (1M Context)")
+                context_tokens_used = estimate_tokens(packet_1m)
+                draft, raw_model = self.generate_chain("long_context_1m", packet_1m, max_output_tokens=max_out_1m, temperature=temp)
+                if "1m_context" not in helpers_used:
+                    helpers_used.append("1m_context")
+                elapsed = time.perf_counter() - t0
+                # Skip tiny-window auditor when full prompt/context exceeds 20K tokens so Decision-1 doesn't mis-audit unseen context
+                skip_1m_audit = (
+                    context_tokens_used > 20_000
+                    or (is_pure_chat and len(prompt) < 25)
+                    or (len(prompt) < 12 and not evidence_str and not copilot_brief)
+                    or (max_latency_s is not None and elapsed >= max_latency_s * 0.65)
+                )
+                if skip_1m_audit:
+                    reply = draft
+                    final_model = self._tag_gemma_model(raw_model, helpers_used)
+                    verified = True
+                else:
+                    audit = self.audit_draft(prompt, draft, evidence_str)
+                    log.info("Audit (1M lane) -> %s", audit.raw)
+                    if audit.action == "pass" or (max_latency_s is not None and (time.perf_counter() - t0) >= max_latency_s * 0.80):
+                        reply = draft
+                        final_model = self._tag_gemma_model(raw_model, helpers_used)
+                        verified = True
+                    else:
+                        retried = True
+                        fix_note = f"Fix issue ({audit.reason}) in previous draft: {trim_to_tokens(draft, 160)}"
+                        packet_1m_retry = build_packet(active_lane_input_cap, fix_note, lane_label="Gemini Flash-Lite (1M Context)")
+                        context_tokens_used = estimate_tokens(packet_1m_retry)
+                        reply, raw_fix = self.generate_chain("long_context_1m", packet_1m_retry, max_output_tokens=max_out_1m, temperature=0.2)
+                        final_model = self._tag_gemma_model(raw_fix, helpers_used)
+                        verified = True
             else:
-                temp = 0.25 if (route.tier in ("code", "hard") or math_solution or copilot_brief) else 0.4
-                max_out = 520 if route.tier in ("code", "hard") else 440
-                budget = 2_400 if (evidence_str or copilot_brief) else 1_500
-                draft, raw_model = self.generate_chain("gemma_primary", build_packet(budget), max_output_tokens=max_out, temperature=temp)
+                max_out = (
+                    (520 if route.tier in ("code", "hard") else 440)
+                    if max_latency_s is not None
+                    else (1_024 if route.tier in ("code", "hard") else 768)
+                )
+                budget = active_lane_input_cap
+                packet_g4 = build_packet(budget, lane_label="Gemma 4 31B")
+                context_tokens_used = estimate_tokens(packet_g4)
+                draft, raw_model = self.generate_chain("gemma_primary", packet_g4, max_output_tokens=max_out, temperature=temp)
                 elapsed = time.perf_counter() - t0
 
                 # Skip slow audit on pure trivial greetings or tight latency cap
@@ -2438,7 +2801,7 @@ class FlagshipOrchestrator:
                             else:
                                 escalated = True
                                 note2 = f"Previous drafts failed audit ({audit.reason}): {trim_to_tokens(draft2, 150)}. Write the accurate final reply."
-                                reply, final_model = self.generate_chain("heavy_fallback", build_packet(4_500, note2), max_output_tokens=620, temperature=0.2)
+                                reply, final_model = self.generate_chain("heavy_fallback", build_packet(min(max_ctx_tokens, 64_000), note2), max_output_tokens=max(620, max_out), temperature=0.2)
                                 verified = True
                     else:
                         # Serious issue flagged: ask Peer Critic API to help Gemma 4 31B fix it cleanly!
@@ -2458,22 +2821,40 @@ class FlagshipOrchestrator:
                             final_model = self._tag_gemma_model(raw_fix, helpers_used)
                         else:
                             note = f"Auditor flagged serious issue ({audit.reason}) in draft: {trim_to_tokens(draft, 150)}. Write the accurate final reply."
-                            reply, final_model = self.generate_chain("heavy_fallback", build_packet(4_500, note), max_output_tokens=620, temperature=0.2)
+                            reply, final_model = self.generate_chain("heavy_fallback", build_packet(min(max_ctx_tokens, 64_000), note), max_output_tokens=max(620, max_out), temperature=0.2)
                         verified = True
 
-        # 4. MEMORY POISONING GUARD (Save ONLY verified answers; async on latency-bounded Scratch bridge)
+        # Resolve exact context window reported for the serving model (provider:model_id exact prefix first)
+        matched_ctx = False
+        for spec in MODELS.values():
+            if final_model.startswith(f"{spec.provider}:{spec.model_id}"):
+                context_window_limit = spec.context_window
+                matched_ctx = True
+                break
+        if not matched_ctx:
+            for spec in MODELS.values():
+                if spec.model_id in final_model:
+                    context_window_limit = spec.context_window
+                    break
+
+        # 4. PERSIST 1M SESSION HISTORY + VECTOR RAG MEMORY (ONLY verified replies!)
         saved_mem = False
-        if verified and len(prompt) >= 12:
-            if max_latency_s is not None:
-                threading.Thread(
-                    target=self.save_memory,
-                    args=(user_id, prompt, reply),
-                    name="scratch-save-mem",
-                    daemon=True,
-                ).start()
-                saved_mem = True
-            else:
-                saved_mem = self.save_memory(user_id, prompt, reply)
+        if verified and reply:
+            try:
+                self.session_ctx.append_turn(user_id, prompt, reply)
+            except Exception as exc:
+                log.debug("Session context append skipped (%s)", exc)
+            if len(prompt) >= 12:
+                if max_latency_s is not None:
+                    threading.Thread(
+                        target=self.save_memory,
+                        args=(user_id, prompt, reply),
+                        name="scratch-save-mem",
+                        daemon=True,
+                    ).start()
+                    saved_mem = True
+                else:
+                    saved_mem = self.save_memory(user_id, prompt, reply)
 
         return OrchestratorResult(
             reply=reply,
@@ -2490,10 +2871,29 @@ class FlagshipOrchestrator:
             verified_for_memory=saved_mem,
             latency_ms=int((time.perf_counter() - t0) * 1000),
             helpers_used=helpers_used,
+            context_tokens_used=context_tokens_used,
+            context_window_limit=context_window_limit,
+            history_turns_included=history_turns,
         )
 
     def full_status(self) -> dict[str, Any]:
         return {
+            "context_window": {
+                "max_context_tokens": get_max_context_tokens(),
+                "gemma_active_budget": get_gemma_context_budget(),
+                "gemma_native_max_tokens": MODELS["gemma_31b"].context_window,
+                "force_1m_context": is_force_1m_context(),
+                "native_1m_models": [
+                    f"{spec.provider}:{spec.model_id}"
+                    for spec in MODELS.values()
+                    if spec.context_window >= 1_000_000 and spec.max_output_tokens > 0
+                ],
+                "routing_strategy": (
+                    "always_1m_flash_lite"
+                    if is_force_1m_context()
+                    else f"gemma4_default_up_to_{get_gemma_context_budget()}_then_auto_1m_flash_lite"
+                ),
+            },
             "llm_providers": self.quota.report(),
             "specialist_and_search_apis": self.toolkit.registry_status(),
             "local_pc_commander_enabled": self.allow_local_pc,
@@ -2559,8 +2959,8 @@ def run_scratch_bridge(orch: FlagshipOrchestrator) -> None:
 
 
 def run_cli(orch: FlagshipOrchestrator) -> None:
-    print("\n=== Flagship ScratchLLM (38-API Mesh + Gemma 4 31B/26B Commander) ===")
-    print("Commands: /status (all 38 APIs & quotas), /quit\n")
+    print("\n=== Flagship ScratchLLM (38-API Mesh + Gemma 4 31B + 1M Context Engine) ===")
+    print("Commands: /status, /context, /load <file>, /clear, /quit\n")
     while True:
         try:
             prompt = input("You > ").strip()
@@ -2574,11 +2974,34 @@ def run_cli(orch: FlagshipOrchestrator) -> None:
         if prompt.lower() == "/status":
             print(json.dumps(orch.full_status(), indent=2))
             continue
+        if prompt.lower() == "/context":
+            st = orch.session_ctx.session_stats("owner_cli")
+            print(
+                f"  [context] turns={st['turns']} stored_tokens={st['tokens']:,} / "
+                f"{get_max_context_tokens():,} (Gemma 4 budget={get_gemma_context_budget():,}, "
+                f"FORCE_1M_CONTEXT={is_force_1m_context()})"
+            )
+            continue
+        if prompt.lower() == "/clear":
+            removed = orch.session_ctx.clear_session("owner_cli")
+            print(f"  [context] Cleared {removed} stored session entries.")
+            continue
+        if prompt.lower().startswith("/load "):
+            fpath = Path(prompt[6:].strip().strip('"').strip("'"))
+            if not fpath.is_file():
+                print(f"  [context] File not found: {fpath}")
+                continue
+            content = fpath.read_text(encoding="utf-8", errors="replace")
+            added_tok = orch.session_ctx.add_document("owner_cli", fpath.name, content)
+            print(f"  [context] Loaded '{fpath.name}' (+{added_tok:,} tokens into 1M session context).")
+            continue
         res = orch.handle(prompt, user_id="owner_cli", on_status=lambda s: print(f"  [status] {s}"))
         print(f"\nAI ({res.final_model} | {res.latency_ms}ms) >\n{res.reply}\n")
         print(
             f"  [trace] tier={res.route.tier} tool={res.specialist_used} search={res.used_search} "
-            f"mem={res.memory_hits} subagents={res.subagents_spawned} retry={res.retried} escalated={res.escalated}\n"
+            f"mem={res.memory_hits} hist={res.history_turns_included} "
+            f"ctx={res.context_tokens_used:,}/{res.context_window_limit:,} "
+            f"subagents={res.subagents_spawned} retry={res.retried} escalated={res.escalated}\n"
         )
 
 
