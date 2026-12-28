@@ -30,7 +30,7 @@ Protocol matched 100% byte-for-byte with `ScratchLLM.sb3` v2:
   - 95-char case-sensitive codec (01..95) + rolling session-seeded cipher
   - Mod-97 weighted integrity checksum verified on BOTH Scratch and Python sides
   - Dual-pipe cloud streaming (REQ_0/REQ_1 -> RES_0/RES_1) + ACK retransmission
-  - Live 18-digit TELEMETRY heartbeat (5s on Direct WS, 8s on external cloud; non-blocking)
+  - Live 18-digit TELEMETRY heartbeat (3.5s on Direct WS, 5.5s on external cloud; non-blocking)
 """
 
 from __future__ import annotations
@@ -193,6 +193,27 @@ class ScratchCipherCodec:
     @staticmethod
     def model_to_badge(final_model: str) -> str:
         low = final_model.lower()
+        # Check external gateway providers first so OpenRouter/Cloudflare/Requesty failovers show their true badge
+        if "blocked" in low:
+            return "11"
+        if "antigravity" in low:
+            return "05"
+        if low.startswith("xai:") or "grok" in low:
+            return "18"
+        if low.startswith("cerebras:") or "cerebras" in low:
+            return "19"
+        if low.startswith("groq:") or "groq" in low:
+            return "06"
+        if low.startswith("openrouter:") or "openrouter" in low:
+            return "07"
+        if low.startswith("cloudflare:") or "cloudflare" in low:
+            return "08"
+        if low.startswith("openai:") or "gpt-" in low:
+            return "09"
+        if any(p in low for p in ("z_ai:", "opencode:", "kilo:", "kilo_legacy:")):
+            return "10"
+        if any(low.startswith(p) for p in ("requesty:", "apinext:", "arena_ai:", "free_ai:", "vercel:", "cohere:", "huggingface:")):
+            return "12"
         if "gemma-4-31b" in low:
             if "+swarm" in low:
                 return "17"
@@ -211,20 +232,6 @@ class ScratchCipherCodec:
             return "03"
         if "3.1-flash-lite" in low:
             return "04"
-        if "antigravity" in low:
-            return "05"
-        if "groq" in low:
-            return "06"
-        if "openrouter" in low:
-            return "07"
-        if "cloudflare" in low:
-            return "08"
-        if "openai" in low or "gpt-" in low:
-            return "09"
-        if "z_ai" in low or "opencode" in low or "kilo" in low:
-            return "10"
-        if "blocked" in low:
-            return "11"
         return "12"
 
 
@@ -285,8 +292,8 @@ def _build_ws_server_options(server_cls: Any = None) -> dict[str, Any]:
 # Supports Direct Built-In WebSocket (/cloud) + TurboWarp Cloud + Scratch Cloud
 # ---------------------------------------------------------------------------
 class ScratchLLMCloudServer:
-    HEARTBEAT_INTERVAL_S = 8.0          # Faster than Scratch's 12s hb_loop so ONLINE never flickers
-    DIRECT_HEARTBEAT_INTERVAL_S = 5.0   # Fast Direct WS tick (survives rapid Green Flag restarts)
+    HEARTBEAT_INTERVAL_S = 5.5          # Fast external heartbeat so Scratch NEVER flickers OFFLINE
+    DIRECT_HEARTBEAT_INTERVAL_S = 3.5   # Fast Direct WS tick (survives rapid Green Flag restarts)
 
     def __init__(self, orchestrator: FlagshipOrchestrator) -> None:
         self.orch = orchestrator
@@ -318,6 +325,9 @@ class ScratchLLMCloudServer:
         self._parts_lock = threading.Lock()
         self._ext_lock = threading.Lock()
         self._hb_lock = threading.Lock()
+        self._turn_lock = threading.Lock()
+        self._session_turn_gen: dict[tuple[str, int], int] = {}
+        self._client_turn_gen: dict[int, int] = {}
         self._running = False
 
         # Direct built-in TurboWarp-compatible WebSocket cloud server state (`/cloud`)
@@ -391,6 +401,15 @@ class ScratchLLMCloudServer:
             self._direct_total_conns += 1
             client_count = len(self._direct_clients)
         log.info("Direct /cloud WS client connected (active=%d, total=%d).", client_count, self._direct_total_conns)
+        # Immediately send a fresh TELEMETRY packet on socket connect so Scratch flips ONLINE right away!
+        try:
+            init_tele = self._build_telemetry_packet()
+            self._last_telemetry_sent = init_tele
+            with self._direct_lock:
+                self._direct_vars["TELEMETRY"] = init_tele
+            self._send_direct_frame(ws, wlock, self._encode_ws_set_frame("TELEMETRY", init_tele))
+        except Exception:
+            pass
 
         try:
             while True:
@@ -428,7 +447,7 @@ class ScratchLLMCloudServer:
                         with self._direct_lock:
                             self._direct_vars[clean_name] = digits
                         if clean_name in ("REQ_0", "REQ_1"):
-                            self._ingest_request_packet(clean_name, digits, transport="direct")
+                            self._ingest_request_packet(clean_name, digits, transport="direct", client_id=id(ws))
         except Exception as exc:
             log.info("Direct /cloud WS closed: %s", exc)
         finally:
@@ -551,7 +570,7 @@ class ScratchLLMCloudServer:
         self._safe_set_cloud("TELEMETRY", pkt, transport=transport)
 
     def _direct_heartbeat_loop(self) -> None:
-        """Independent 5-second heartbeat for Direct /cloud WS clients (never blocked by external cloud)."""
+        """Independent 3.5-second heartbeat for Direct /cloud WS clients (never blocked by external cloud)."""
         while self._running:
             time.sleep(self.DIRECT_HEARTBEAT_INTERVAL_S)
             with self._direct_lock:
@@ -562,15 +581,53 @@ class ScratchLLMCloudServer:
                 except Exception:
                     pass
 
-    def _stream_packets_with_ack(self, session_id: int, packets: list[str], transport: str) -> None:
+    def _register_turn(self, transport: str, session_id: int, client_id: Optional[int] = None) -> tuple[int, int]:
+        with self._turn_lock:
+            skey = (transport, session_id)
+            sgen = self._session_turn_gen.get(skey, 0) + 1
+            self._session_turn_gen[skey] = sgen
+            cgen = 0
+            if client_id is not None:
+                cgen = self._client_turn_gen.get(client_id, 0) + 1
+                self._client_turn_gen[client_id] = cgen
+            return sgen, cgen
+
+    def _is_turn_stale(
+        self,
+        transport: str,
+        session_id: int,
+        sess_gen: int,
+        client_id: Optional[int] = None,
+        cli_gen: int = 0,
+    ) -> bool:
+        with self._turn_lock:
+            if sess_gen and self._session_turn_gen.get((transport, session_id), 0) != sess_gen:
+                return True
+            if client_id is not None and cli_gen and self._client_turn_gen.get(client_id, 0) != cli_gen:
+                return True
+            return False
+
+    def _stream_packets_with_ack(
+        self,
+        session_id: int,
+        packets: list[str],
+        transport: str,
+        sess_gen: int = 0,
+        client_id: Optional[int] = None,
+        cli_gen: int = 0,
+    ) -> None:
         """
         Streams encoded packets over RES_0 and RES_1 alternating for throughput,
-        listening to Scratch's ACK variable for Mod-97 confirmation or resend!
+        listening to Scratch's ACK variable for Mod-97 confirmation or resend.
+        Immediately aborts if superseded by a newer prompt (zero stale replies!).
         """
         total = len(packets)
         idx = 1
         retries = 0
         while idx <= total:
+            if self._is_turn_stale(transport, session_id, sess_gen, client_id, cli_gen):
+                log.info("[SID %04d|%s] Aborted stale stream at chunk %d/%d (newer prompt active).", session_id, transport, idx, total)
+                return
             pipe = "RES_0" if (idx % 2 == 1) else "RES_1"
             self._safe_set_cloud(pipe, packets[idx - 1], transport=transport)
             log.info(
@@ -590,6 +647,9 @@ class ScratchLLMCloudServer:
             retry_requested = False
             deadline = time.time() + 4.5
             while time.time() < deadline:
+                if self._is_turn_stale(transport, session_id, sess_gen, client_id, cli_gen):
+                    log.info("[SID %04d|%s] Aborted stale ACK wait at chunk %d/%d.", session_id, transport, idx, total)
+                    return
                 ack_raw = re.sub(r"\D", "", self._safe_get_cloud("ACK", transport=transport))
                 if len(ack_raw) >= 8 and int(ack_raw[0:4]) == session_id:
                     ack_idx = int(ack_raw[4:6])
@@ -610,14 +670,26 @@ class ScratchLLMCloudServer:
                 idx += 1
                 retries = 0
 
-    def handle_decoded_prompt(self, session_id: int, mode: str, prompt_text: str, transport: str = "external") -> None:
+    def handle_decoded_prompt(
+        self,
+        session_id: int,
+        mode: str,
+        prompt_text: str,
+        transport: str = "external",
+        sess_gen: int = 0,
+        client_id: Optional[int] = None,
+        cli_gen: int = 0,
+    ) -> None:
         t_start = time.time()
-        log.info("[SID %04d|%s] Prompt (%s): %s", session_id, transport, mode, prompt_text[:100])
+        log.info("[SID %04d|%s] Prompt (%s, gen=%d): %s", session_id, transport, mode, sess_gen, prompt_text[:100])
         self.total_prompts_handled += 1
         self.last_prompt_seen = prompt_text[:120]
         self.last_req_ts = t_start
 
-        # Immediate routing pulse on Scratch HUD
+        if self._is_turn_stale(transport, session_id, sess_gen, client_id, cli_gen):
+            return
+
+        # Immediate routing pulse + fresh telemetry tick on Scratch HUD
         try:
             self._safe_set_cloud(
                 "RES_0",
@@ -630,6 +702,8 @@ class ScratchLLMCloudServer:
             pass
 
         def on_status(msg: str) -> None:
+            if self._is_turn_stale(transport, session_id, sess_gen, client_id, cli_gen):
+                return
             st = ScratchCipherCodec.STATUS_SEARCHING
             if "antigravity" in msg.lower():
                 st = ScratchCipherCodec.STATUS_ANTIGRAVITY
@@ -642,8 +716,8 @@ class ScratchLLMCloudServer:
                 pass
 
         try:
-            # Stay safely under ScratchLLM.sb3's 28s timeout unless Antigravity long_horizon (180s)
-            latency_cap = None if mode == "long_horizon" else 24.0
+            # Stay safely under ScratchLLM.sb3's 38-50s timeout unless Antigravity long_horizon (180s)
+            latency_cap = None if mode == "long_horizon" else 22.0
             res = self.orch.handle(
                 prompt_text,
                 user_id=f"scratch_{session_id}",
@@ -651,6 +725,9 @@ class ScratchLLMCloudServer:
                 forced_mode=None if mode == "auto" else mode,
                 max_latency_s=latency_cap,
             )
+            if self._is_turn_stale(transport, session_id, sess_gen, client_id, cli_gen):
+                log.info("[SID %04d|%s] Dropping completed stale reply (newer prompt superseded gen=%d).", session_id, transport, sess_gen)
+                return
             self._last_latency_ms = res.latency_ms
             self.last_prompt_error = ""
             self.last_reply_preview = res.scratch_reply[:140]
@@ -661,10 +738,20 @@ class ScratchLLMCloudServer:
                 model_badge=badge,
                 status_code=ScratchCipherCodec.STATUS_DATA,
             )
-            # Ensure Scratch observes the routing->data transition (>0.18s poll tick) even for instant replies
-            if time.time() - t_start < 0.25:
-                time.sleep(0.25 - (time.time() - t_start))
-            self._stream_packets_with_ack(session_id, packets, transport=transport)
+            # Ensure Scratch observes the routing->data transition even for instant replies
+            min_gap = 0.25 if transport == "direct" else 0.55
+            if time.time() - t_start < min_gap:
+                time.sleep(min_gap - (time.time() - t_start))
+            if self._is_turn_stale(transport, session_id, sess_gen, client_id, cli_gen):
+                return
+            self._stream_packets_with_ack(
+                session_id,
+                packets,
+                transport=transport,
+                sess_gen=sess_gen,
+                client_id=client_id,
+                cli_gen=cli_gen,
+            )
             log.info(
                 "[SID %04d|%s] Completed via %s (%dms, %d packets, tool=%s)",
                 session_id,
@@ -686,6 +773,8 @@ class ScratchLLMCloudServer:
                 model_badge="12",
                 status_code=ScratchCipherCodec.STATUS_DATA,
             )[0]
+            if self._is_turn_stale(transport, session_id, sess_gen, client_id, cli_gen):
+                return
             if time.time() - t_start < 0.25:
                 time.sleep(0.25 - (time.time() - t_start))
             try:
@@ -693,7 +782,14 @@ class ScratchLLMCloudServer:
             except Exception:
                 pass
 
-    def _ingest_request_packet(self, tag: str, raw: str, transport: str, from_event: bool = False) -> None:
+    def _ingest_request_packet(
+        self,
+        tag: str,
+        raw: str,
+        transport: str,
+        from_event: bool = False,
+        client_id: Optional[int] = None,
+    ) -> None:
         raw_clean = re.sub(r"\D", "", str(raw or ""))
         if not raw_clean or raw_clean == "0":
             return
@@ -735,18 +831,29 @@ class ScratchLLMCloudServer:
         mode = parsed["mode"]
         with self._parts_lock:
             key = (transport, sid)
-            bucket = self._pending_parts.setdefault(key, {})
-            bucket[parsed["chunk_idx"]] = parsed["text"]
-            if len(bucket) >= parsed["total_chunks"]:
-                full_prompt = "".join(bucket[i] for i in sorted(bucket))
-                del self._pending_parts[key]
+            tot = max(1, int(parsed["total_chunks"]))
+            if tot == 1:
+                self._pending_parts.pop(key, None)
+                full_prompt = parsed["text"]
+            else:
+                bucket = self._pending_parts.get(key)
+                if not bucket or bucket.get(-1) != tot or (now - float(bucket.get(-2, 0.0))) > 20.0:
+                    bucket = {-1: tot, -2: now}
+                    self._pending_parts[key] = bucket
+                bucket[-2] = now
+                bucket[parsed["chunk_idx"]] = parsed["text"]
+                chunk_keys = [k for k in bucket if k > 0]
+                if len(chunk_keys) >= tot:
+                    full_prompt = "".join(str(bucket[i]) for i in sorted(chunk_keys))
+                    del self._pending_parts[key]
 
         if full_prompt is not None:
-            # Always run LLM inference off the polling/WS loop so heartbeat & ACKs stay live!
+            # Bump turn generation immediately so any older in-flight prompt aborts & NEVER sends stale packets!
+            sess_gen, cli_gen = self._register_turn(transport, sid, client_id)
             threading.Thread(
                 target=self.handle_decoded_prompt,
-                args=(sid, mode, full_prompt, transport),
-                name=f"prompt-{transport}-{sid}",
+                args=(sid, mode, full_prompt, transport, sess_gen, client_id, cli_gen),
+                name=f"prompt-{transport}-{sid}-g{sess_gen}",
                 daemon=True,
             ).start()
 
@@ -808,7 +915,7 @@ class ScratchLLMCloudServer:
 
     def run_forever(self) -> None:
         self._running = True
-        # Start independent 5s heartbeat thread for Direct /cloud WS clients
+        # Start independent 3.5s heartbeat thread for Direct /cloud WS clients
         threading.Thread(target=self._direct_heartbeat_loop, name="direct-ws-hb", daemon=True).start()
         last_hb = 0.0
         while self._running:
@@ -840,6 +947,8 @@ class ScratchLLMCloudServer:
                         self.cloud_backend,
                         self.project_id,
                     )
+                    self._publish_telemetry(broadcast_external=True)
+                    last_hb = time.time()
 
                 self._poll_once()
                 if time.time() - last_hb >= self.HEARTBEAT_INTERVAL_S:
@@ -856,11 +965,11 @@ class ScratchLLMCloudServer:
                 self.connect_stage = "retrying"
                 self.cloud = None
                 self.last_error = str(exc)[:140]
-                log.warning("Cloud loop error (%s); retrying in 8s...", exc)
+                log.warning("Cloud loop error (%s); retrying in 3s...", exc)
                 if time.time() - last_hb >= self.HEARTBEAT_INTERVAL_S:
                     self._publish_telemetry(broadcast_external=False)
                     last_hb = time.time()
-                time.sleep(8.0)
+                time.sleep(3.0)
 
     def health_summary(self, host: str = "") -> dict[str, Any]:
         with self._direct_lock:
